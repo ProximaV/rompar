@@ -2,6 +2,7 @@
 import traceback
 import pathlib
 import json
+import cv2 as cv
 
 from .. import Rompar, Config, ImgXY
 from rompar.util import json_load_exit_bad, exit_message
@@ -12,9 +13,10 @@ from PyQt5 import QtWidgets
 
 from .about import RomparAboutDialog
 from .findhexdialog import FindHexDialog
+from .romparoverlay import RomparOverlayItem
 
 # Parse the ui file once.
-from rompar.history import MoveColumnCommand, MoveRowCommand
+from rompar.history import MoveColumnCommand, MoveRowCommand, ToggleBitCommand
 
 import sys, os.path
 from PyQt5 import uic
@@ -25,6 +27,9 @@ del sys.path[-1] # Remove the now unnecessary path entry
 
 MODE_EDIT_GRID = 0
 MODE_EDIT_DATA = 1
+
+_TARGET_COLOR_TABLE = [QtGui.qRgb(0, 0, 0)] * 256
+_TARGET_COLOR_TABLE[255] = QtGui.qRgb(255, 0, 0)
 
 class RomparUiQt(QtWidgets.QMainWindow):
     def __init__(self, config, *, img_fn=None, grid_fn=None,
@@ -109,37 +114,55 @@ class RomparUiQt(QtWidgets.QMainWindow):
         self.ui.actionDataLSBitMode.setChecked(self.config.LSB_Mode)
         self.ui.actionDataNorMaskMode.setChecked(self.config.nor_mask_mode)
 
-        # Create buffers to show Rompar image in UI.
-        self.pixmapitem = QtWidgets.QGraphicsPixmapItem()
+        # Create scene layers:
+        #   z=0  blank black background rect (zero-RAM blank mode)
+        #   z=1  base image pixmap (Original or Target, re-uploaded ONLY when base image changes)
+        #   z=10 dynamic viewport-culled + LOD overlay (grid, handles, circles, peephole, hex/bin text, annotations)
         self.scene = QtWidgets.QGraphicsScene()
+        self.scene.setSceneRect(0, 0, self.romp.img_width, self.romp.img_height)
+
+        self.blank_bg_item = QtWidgets.QGraphicsRectItem(0, 0, self.romp.img_width, self.romp.img_height)
+        self.blank_bg_item.setBrush(QtGui.QBrush(QtCore.Qt.black))
+        self.blank_bg_item.setPen(QtGui.QPen(QtCore.Qt.NoPen))
+        self.blank_bg_item.setZValue(0)
+        self.blank_bg_item.hide()
+        self.scene.addItem(self.blank_bg_item)
+
+        self.pixmapitem = QtWidgets.QGraphicsPixmapItem()
+        self.pixmapitem.setZValue(1)
         self.scene.addItem(self.pixmapitem)
-        
+
+        self.overlay_item = RomparOverlayItem(self.romp, graphics_view=self.ui.graphicsView)
+        self.overlay_item.setZValue(10)
+        self.scene.addItem(self.overlay_item)
+
+        # Base pixmap caches
+        self._active_base_key = None
+        self._pixmap_original = None
+        self._cached_target_ver = None
+        self._pixmap_target = None
+
         # Selection Box Item (Hidden by default)
         self.selection_box_item = QtWidgets.QGraphicsRectItem()
         self.selection_box_item.setPen(QtGui.QPen(QtCore.Qt.cyan))
         self.selection_box_item.setZValue(100) # Ensure it is on top
         self.selection_box_item.hide()
-        self.selection_box_item.setZValue(100) # Ensure it is on top
-        self.selection_box_item.hide()
         self.scene.addItem(self.selection_box_item)
         
         # Grid Drag Overlays
-        self.drag_lines = [] # List of (QGraphicsLineItem, original_line_obj)
+        self.drag_lines = [] # List of (QGraphicsLineItem, start, end)
 
         self.ui.graphicsView.setScene(self.scene)
         self.ui.graphicsView.setAlignment(QtCore.Qt.AlignTop|QtCore.Qt.AlignLeft)
+        self.ui.graphicsView.setViewportUpdateMode(QtWidgets.QGraphicsView.MinimalViewportUpdate)
 
         # Must be loaded before initial draw
         if txt:
-            self.romp.load_txt_data(open(txt, "r"))
+            with open(txt, "r") as txt_file:
+                self.romp.load_txt_data(txt_file)
 
         # Do initial draw
-        self.img = self.romp.render_image(rgb=True)
-        self.qImg = QtGui.QImage(self.img.data,
-                                 self.romp.img_width, self.romp.img_height,
-                                 self.romp.img_channels * self.romp.img_width,
-                                 QtGui.QImage.Format_RGB888)
-        self.pixmapitem.setPixmap(QtGui.QPixmap(self.qImg))
+        self._update_base_pixmap()
 
         if self.grid_fn:
              self.set_edit_mode(MODE_EDIT_DATA)
@@ -148,9 +171,75 @@ class RomparUiQt(QtWidgets.QMainWindow):
              self.ui.actionSave.setEnabled(False)
              self.ui.actionBackupSave.setEnabled(False)
 
-    def display_image(self, viewport=None, fast=False):
-        self.romp.render_image(img_display=self.img, rgb=True, viewport=viewport, fast=fast)
-        self.pixmapitem.setPixmap(QtGui.QPixmap(self.qImg))
+        # Init CV Spinboxes (block signals during initial sync so loaded JSON data is not overwritten;
+        # slots are already auto-connected once by setupUi's connectSlotsByName via @pyqtSlot)
+        for sb, val in (
+            (self.ui.sbRadius, int(self.config.radius)),
+            (self.ui.sbDilate, int(self.config.dilate)),
+            (self.ui.sbErode, float(self.config.erode)),
+            (self.ui.sbFont, float(self.config.font_size)),
+            (self.ui.sbBitThresh, int(self.config.bit_thresh_div)),
+            (self.ui.sbPixThresh, int(self.config.pix_thresh_min)),
+        ):
+            sb.blockSignals(True)
+            sb.setKeyboardTracking(False)
+            sb.setValue(val)
+            sb.blockSignals(False)
+
+
+    def _update_base_pixmap(self):
+        if self.config.img_display_blank_image:
+            wanted_key = ('blank',)
+        elif self.config.img_display_original:
+            wanted_key = ('original',)
+        else:
+            wanted_key = ('target', self.romp.target_version)
+
+        if self._active_base_key == wanted_key:
+            return
+
+        if wanted_key[0] == 'blank':
+            self.pixmapitem.hide()
+            self.blank_bg_item.show()
+        elif wanted_key[0] == 'original':
+            if self._pixmap_original is None:
+                rgb = cv.cvtColor(self.romp.img_original, cv.COLOR_BGR2RGB)
+                qimg = QtGui.QImage(
+                    rgb.data, self.romp.img_width, self.romp.img_height,
+                    rgb.strides[0], QtGui.QImage.Format_RGB888
+                )
+                self._pixmap_original = QtGui.QPixmap.fromImage(qimg)
+            self.pixmapitem.setPixmap(self._pixmap_original)
+            self.pixmapitem.show()
+            self.blank_bg_item.hide()
+        else:
+            ver = wanted_key[1]
+            if self._cached_target_ver != ver or self._pixmap_target is None:
+                mask = self.romp.img_target_mask
+                qimg = QtGui.QImage(
+                    mask.data, self.romp.img_width, self.romp.img_height,
+                    mask.strides[0], QtGui.QImage.Format_Indexed8
+                )
+                qimg.setColorTable(_TARGET_COLOR_TABLE)
+                self._pixmap_target = QtGui.QPixmap.fromImage(qimg)
+                self._cached_target_ver = ver
+            self.pixmapitem.setPixmap(self._pixmap_target)
+            self.pixmapitem.show()
+            self.blank_bg_item.hide()
+
+        self._active_base_key = wanted_key
+
+    def display_image(self, viewport=None, fast=False, dirty_rect=None):
+        self._update_base_pixmap()
+        self.overlay_item.fast_mode = bool(fast)
+        if dirty_rect is not None:
+            x, y, w, h = dirty_rect
+            self.overlay_item.update(QtCore.QRectF(float(x), float(y), float(w), float(h)))
+        elif viewport is not None:
+            x, y, w, h = viewport
+            self.overlay_item.update(QtCore.QRectF(float(x), float(y), float(w), float(h)))
+        else:
+            self.overlay_item.update()
 
     def showTempStatus(self, *msg):
         full_msg = " ".join((str(part) for part in msg))
@@ -204,10 +293,10 @@ class RomparUiQt(QtWidgets.QMainWindow):
 
     def shift_xy(self, dx, dy):
         self.romp.shift_xy(dx, dy)
-        self.romp.redraw_grid()
         self.display_image()
 
     def set_edit_mode(self, mode):
+        self.ui.buttonToggleMode.blockSignals(True)
         if mode == MODE_EDIT_GRID:
             print("Changing edit mode to GRID")
             self.mode = MODE_EDIT_GRID
@@ -218,6 +307,7 @@ class RomparUiQt(QtWidgets.QMainWindow):
             self.mode = MODE_EDIT_DATA
             self.ui.buttonToggleMode.setChecked(False)
             self.romp.set_grid_mode(False)
+        self.ui.buttonToggleMode.blockSignals(False)
         self.romp.grid_dirty = True # Force redraw to update handles
         self.display_image()
 
@@ -289,18 +379,26 @@ class RomparUiQt(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot()
     def on_actionUndo_triggered(self):
-        if self.romp.history.undo():
+        cmd = self.romp.history.undo()
+        if cmd:
             self.romp.grid_dirty = True
-            self.display_image()
+            if isinstance(cmd, ToggleBitCommand):
+                self.display_image(dirty_rect=self.romp.get_bit_dirty_rect(cmd.bit_xy))
+            else:
+                self.display_image()
             self.showTempStatus('Undid last action')
         else:
              self.showTempStatus('Nothing to Undo')
 
     @QtCore.pyqtSlot()
     def on_actionRedo_triggered(self):
-        if self.romp.history.redo():
+        cmd = self.romp.history.redo()
+        if cmd:
             self.romp.grid_dirty = True
-            self.display_image()
+            if isinstance(cmd, ToggleBitCommand):
+                self.display_image(dirty_rect=self.romp.get_bit_dirty_rect(cmd.bit_xy))
+            else:
+                self.display_image()
             self.showTempStatus('Redid last action')
         else:
              self.showTempStatus('Nothing to Redo')
@@ -308,7 +406,6 @@ class RomparUiQt(QtWidgets.QMainWindow):
     @QtCore.pyqtSlot()
     def on_actionRedrawGrid_triggered(self):
         self.romp.grid_dirty = True
-        self.romp.redraw_grid()
         self.display_image()
         self.showTempStatus('Grid Redrawn')
 
@@ -353,14 +450,14 @@ class RomparUiQt(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot()
     def on_actionRadiusIncrease_triggered(self):
-        self.config.radius += 1
-        self.showTempStatus('Radius %d' % self.config.radius)
-        self.romp.grid_dirty = True
-        self.romp.read_data()
-        self.display_image()
+        self.ui.sbRadius.setValue(self.ui.sbRadius.value() + 1)
     @QtCore.pyqtSlot()
     def on_actionRadiusDecrease_triggered(self):
-        self.config.radius = max(self.config.radius-1, 1)
+        self.ui.sbRadius.setValue(self.ui.sbRadius.value() - 1)
+        
+    @QtCore.pyqtSlot(int)
+    def on_sbRadius_valueChanged(self, val):
+        self.config.radius = max(int(val), 1)
         self.showTempStatus('Radius %d' % self.config.radius)
         self.romp.grid_dirty = True
         self.romp.read_data()
@@ -368,65 +465,70 @@ class RomparUiQt(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot()
     def on_actionDilateIncrease_triggered(self):
-        self.config.dilate += 1
-        self.showTempStatus('Dilate %d' % self.config.dilate)
-        self.romp.read_data()
-        self.display_image()
+        self.ui.sbDilate.setValue(self.ui.sbDilate.value() + 1)
     @QtCore.pyqtSlot()
     def on_actionDilateDecrease_triggered(self):
-        self.config.dilate = max(self.config.dilate - 1, 0)
+        self.ui.sbDilate.setValue(self.ui.sbDilate.value() - 1)
+        
+    @QtCore.pyqtSlot(int)
+    def on_sbDilate_valueChanged(self, val):
+        self.config.dilate = int(val)
         self.showTempStatus('Dilate %d' % self.config.dilate)
         self.romp.read_data()
         self.display_image()
 
     @QtCore.pyqtSlot()
     def on_actionErodeIncrease_triggered(self):
-        self.config.erode += 1
-        self.showTempStatus('Erode %f' % self.config.erode)
-        self.romp.read_data()
-        self.display_image()
+        self.ui.sbErode.setValue(self.ui.sbErode.value() + 1.0)
     @QtCore.pyqtSlot()
     def on_actionErodeDecrease_triggered(self):
-        self.config.font_size = max(self.config.font_size - 0.1, 0)
+        self.ui.sbErode.setValue(self.ui.sbErode.value() - 1.0)
+        
+    @QtCore.pyqtSlot(float)
+    def on_sbErode_valueChanged(self, val):
+        self.config.erode = float(val)
         self.showTempStatus('Erode %f' % self.config.erode)
         self.romp.read_data()
         self.display_image()
 
     @QtCore.pyqtSlot()
     def on_actionFontIncrease_triggered(self):
-        self.config.font_size += 0.1
-        self.showTempStatus('Font Size %f' % self.config.font_size)
-        self.romp.read_data()
-        self.display_image()
+        self.ui.sbFont.setValue(self.ui.sbFont.value() + 0.1)
     @QtCore.pyqtSlot()
     def on_actionFontDecrease_triggered(self):
-        self.config.font_size = max(self.config.font_size - 0.1, 0)
+        self.ui.sbFont.setValue(self.ui.sbFont.value() - 0.1)
+        
+    @QtCore.pyqtSlot(float)
+    def on_sbFont_valueChanged(self, val):
+        self.config.font_size = float(val)
         self.showTempStatus('Font Size %f' % self.config.font_size)
-        self.romp.read_data()
+        self.romp.data_dirty = True
         self.display_image()
 
     @QtCore.pyqtSlot()
     def on_actionBitThresholdDivisorIncrease_triggered(self):
-        self.config.bit_thresh_div += 1
-        self.showTempStatus('Threshold div %d' % self.config.bit_thresh_div)
-        self.romp.read_data()
-        self.display_image()
+        self.ui.sbBitThresh.setValue(self.ui.sbBitThresh.value() + 1)
     @QtCore.pyqtSlot()
     def on_actionBitThresholdDivisorDecrease_triggered(self):
-        self.config.bit_thresh_div -= 1
+        self.ui.sbBitThresh.setValue(self.ui.sbBitThresh.value() - 1)
+        
+    @QtCore.pyqtSlot(int)
+    def on_sbBitThresh_valueChanged(self, val):
+        self.config.bit_thresh_div = int(val)
         self.showTempStatus('Threshold div %d' % self.config.bit_thresh_div)
         self.romp.read_data()
         self.display_image()
 
     @QtCore.pyqtSlot()
     def on_actionPixelThresholdMinimumIncrease_triggered(self):
-        self.config.pix_thresh_min = min(self.config.pix_thresh_min + 1, 0xFF)
-        self.showTempStatus('Threshold filter %d' % self.config.pix_thresh_min)
-        self.romp.read_data()
-        self.display_image()
+        self.ui.sbPixThresh.setValue(self.ui.sbPixThresh.value() + 1)
     @QtCore.pyqtSlot()
     def on_actionPixelThresholdMinimumDecrease_triggered(self):
-        self.config.pix_thresh_min = max(self.config.pix_thresh_min - 1, 0x01)
+        self.ui.sbPixThresh.setValue(self.ui.sbPixThresh.value() - 1)
+
+    @QtCore.pyqtSlot(int)
+    def on_sbPixThresh_valueChanged(self, val):
+        self.config.pix_thresh_min = int(val)
         self.showTempStatus('Threshold filter %d' % self.config.pix_thresh_min)
         self.romp.read_data()
         self.display_image()
@@ -480,6 +582,8 @@ class RomparUiQt(QtWidgets.QMainWindow):
     def on_actionDataInverted_triggered(self, checked):
         self.showTempStatus('Display %sinverted' % ("" if checked else "NOT "))
         self.config.inverted = checked
+        self.romp.grid_dirty = True
+        self.romp.data_dirty = True
         self.display_image()
 
     @QtCore.pyqtSlot(bool)
@@ -548,19 +652,18 @@ class RomparUiQt(QtWidgets.QMainWindow):
         img_xy = ImgXY(int(qimg_xy.x()), int(qimg_xy.y()))
         if self.mode == MODE_EDIT_DATA: # Data Edit Mode
             try:
-                self.romp.toggle_data(self.romp.imgxy_to_bitxy(img_xy))
-                self.display_image()
-            except IndexError as e:
+                bit_xy = self.romp.imgxy_to_bitxy(img_xy)
+                dirty_rect = self.romp.get_bit_dirty_rect(bit_xy)
+                self.romp.toggle_data(bit_xy)
+                self.display_image(dirty_rect=dirty_rect)
+            except IndexError:
                 print("No bit toggled")
         elif self.mode == MODE_EDIT_GRID: # Grid Edit Mode
             hit = self.romp.grid_hit_test(img_xy)
-            if hit:
-                 # Handled by eventFilter (Press/Release)
-                 pass
-            else:
-                 do_autocenter = keymods & QtCore.Qt.ShiftModifier
-                 self.romp.grid_add_vertical_line(img_xy, do_autocenter)
-            self.display_image()
+            if not hit:
+                do_autocenter = keymods & QtCore.Qt.ShiftModifier
+                self.romp.grid_add_vertical_line(img_xy, do_autocenter)
+                self.display_image()
     @QtCore.pyqtSlot(QtCore.QPointF, int)
     def on_graphicsView_sceneRightClicked(self, qimg_xy, keymods):
         img_xy = ImgXY(int(qimg_xy.x()), int(qimg_xy.y()))

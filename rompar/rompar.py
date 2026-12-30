@@ -15,6 +15,9 @@ YELLOW = (0x00, 0xff, 0xff)
 WHITE  = (0xff, 0xff, 0xff)
 CYAN   = (0xff, 0xff, 0x00)
 
+_HEX_LUT = numpy.array([f"{i:02X}" for i in range(256)])
+_BIN_LUT = numpy.array([f"{i:08b}" for i in range(256)])
+
 from .history import (History, Command, MoveColumnCommand, MoveRowCommand, 
                       ToggleBitCommand, AddColumnCommand, DeleteColumnCommand, 
                       AddRowCommand, DeleteRowCommand)
@@ -129,6 +132,18 @@ class Rompar(object):
         self._grid_lines_v = [] # Vertical lines (stored as x positions)
         self._grid_lines_h = [] # Horizontal lines (stored as y positions)
 
+        # Version counters and geometry/packing caches for fast scene overlay rendering
+        self.target_version = 0
+        self.geom_version = 0
+        self.data_version = 0
+        self._geom_cache = None
+        self._packed_cache_key = None
+        self._packed_cache_val = None
+
+        # Caching flags (kept for backward compatibility with headless render_image)
+        self.grid_dirty = True
+        self.data_dirty = True
+
         if grid_json:
             self.load_json(grid_json, grid_dir_path)
 
@@ -146,30 +161,29 @@ class Rompar(object):
         print ('Image is %dx%d; %d channels' %
                (self.img_width, self.img_height, self.img_channels))
 
-        # Image buffers
-        self.img_target = numpy.copy(self.img_original)
-        self.img_grid = numpy.zeros(self.img_original.shape, numpy.uint8)
-        self.img_peephole = numpy.zeros(self.img_original.shape, numpy.uint8)
+        # Image buffers: keep single-channel target mask + integral image to save ~70% RAM.
+        # Full 3-channel overlay buffers are allocated lazily only if headless render_image() is called.
+        self.img_target_mask = numpy.zeros(self.img_original.shape[:2], numpy.uint8)
+        self._target_integral = None
+        self._img_target_3ch = None
+        self._img_grid = None
+        self._img_peephole = None
+        self._img_data_cache = None
 
-        # Caching
-        self.grid_dirty = True
-        self.data_dirty = True
         self.is_grid_mode = False
-        self.img_data_cache = numpy.zeros(self.img_original.shape, numpy.uint8)
-        
         self.history = History()
-        
-        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.config.threads)
+        self.executor = None
 
         self.__process_target_image()
 
-        self.__data = numpy.ndarray((self.bit_height, self.bit_width), dtype=bool)
-        
-        self.nor_errors = set()
+        self.__data = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        self.nor_error_mask = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
 
-        if not (grid_json and grid_json['data'] and
+        if not (grid_json and grid_json.get('data') and
                 self.__parse_grid_bit_data(grid_json['data'])):
             self.read_data()
+        elif self.config.nor_mask_mode:
+            self.update_nor_errors()
 
     def load_json(self, grid_json, grid_dir_path):
         if self.img_fn is None:
@@ -189,7 +203,7 @@ class Rompar(object):
                 # saving and loading a grid's configuration.
                 self.img_fn = grid_dir_path / self.img_fn
                 self.img_fn = self.img_fn.resolve()
-        if self.group_cols is None:
+        if not self.group_cols:
             self.group_cols = grid_json.get('group_cols')
             self.group_rows = grid_json.get('group_rows')
 
@@ -208,6 +222,7 @@ class Rompar(object):
 
         self._grid_lines_h = parse_legacy_list(grid_json.get('grid_points_y', []))
         self._grid_lines_h.sort(key=lambda l: l.start)
+        self._invalidate_geometry()
 
         self.config.update(grid_json['config'])
 
@@ -235,82 +250,197 @@ class Rompar(object):
         # Respect loaded radius if present
         if grid_json.get('radius'):
              self.config.radius = grid_json.get('radius')
-             
-        # Initialize NOR errors if mode is enabled (though empty set is fine)
-        if self.config.nor_mask_mode:
-             self.update_nor_errors()
+
+    @property
+    def img_target(self):
+        if self._img_target_3ch is None:
+            self._img_target_3ch = numpy.zeros(self.img_original.shape, numpy.uint8)
+            self._img_target_3ch[:, :, 2] = self.img_target_mask
+        return self._img_target_3ch
+
+    @property
+    def img_grid(self):
+        if self._img_grid is None:
+            self._img_grid = numpy.zeros(self.img_original.shape, numpy.uint8)
+        return self._img_grid
+
+    @property
+    def img_peephole(self):
+        if self._img_peephole is None:
+            self._img_peephole = numpy.zeros(self.img_original.shape, numpy.uint8)
+        return self._img_peephole
+
+    @property
+    def img_data_cache(self):
+        if self._img_data_cache is None:
+            self._img_data_cache = numpy.zeros(self.img_original.shape, numpy.uint8)
+        return self._img_data_cache
+
+    @property
+    def nor_errors(self):
+        if not self.config.nor_mask_mode or self.nor_error_mask.size == 0:
+            return set()
+        ys, xs = numpy.nonzero(self.nor_error_mask)
+        return {BitXY(int(x), int(y)) for x, y in zip(xs.tolist(), ys.tolist())}
+
+    def _invalidate_geometry(self):
+        self._geom_cache = None
+        self.geom_version += 1
+        self.grid_dirty = True
+        self.data_dirty = True
+
+    def _mark_data_changed(self):
+        self.data_version += 1
+        self.data_dirty = True
+        self.grid_dirty = True
+
+    def get_data_array(self):
+        return self.__data
+
+    def get_grid_geometry(self):
+        if self._geom_cache is not None:
+            return self._geom_cache
+
+        Vs = numpy.array([l.start for l in self._grid_lines_v], dtype=numpy.float64)
+        Ve = numpy.array([l.end for l in self._grid_lines_v], dtype=numpy.float64)
+        Hs = numpy.array([l.start for l in self._grid_lines_h], dtype=numpy.float64)
+        He = numpy.array([l.end for l in self._grid_lines_h], dtype=numpy.float64)
+
+        H, W = self.img_height, self.img_width
+
+        if len(Vs) > 0 and len(Hs) > 0:
+            dv = ((Ve - Vs) / H).reshape(1, -1) if H > 0 else numpy.zeros((1, len(Vs)))
+            dh = ((He - Hs) / W).reshape(-1, 1) if W > 0 else numpy.zeros((len(Hs), 1))
+            Vs_2d = Vs.reshape(1, -1)
+            Hs_2d = Hs.reshape(-1, 1)
+            denom = 1.0 - dv * dh
+            denom[numpy.abs(denom) < 1e-9] = 1.0
+            gx = (Vs_2d + dv * Hs_2d) / denom
+            gy = Hs_2d + dh * gx
+            mg_x = gx.astype(numpy.int32)
+            mg_y = gy.astype(numpy.int32)
+        else:
+            mg_x = numpy.zeros((len(Hs), len(Vs)), dtype=numpy.int32)
+            mg_y = numpy.zeros((len(Hs), len(Vs)), dtype=numpy.int32)
+
+        self._geom_cache = {
+            'mg_x': mg_x,
+            'mg_y': mg_y,
+            'v_starts': Vs,
+            'v_ends': Ve,
+            'v_min': numpy.minimum(Vs, Ve),
+            'v_max': numpy.maximum(Vs, Ve),
+            'h_starts': Hs,
+            'h_ends': He,
+            'h_min': numpy.minimum(Hs, He),
+            'h_max': numpy.maximum(Hs, He),
+        }
+        return self._geom_cache
+
+    def get_packed_bytes(self):
+        H_bits, W_bits = self.__data.shape
+        gcols = self.group_cols
+        if gcols < 8 or W_bits < gcols or H_bits == 0:
+            empty_bytes = numpy.zeros((H_bits, 0), dtype=numpy.uint8)
+            empty_cols = numpy.zeros(0, dtype=numpy.int32)
+            return empty_bytes, empty_cols
+
+        key = (self.data_version, bool(self.config.inverted), bool(self.config.LSB_Mode), gcols, W_bits, H_bits)
+        if self._packed_cache_key == key and self._packed_cache_val is not None:
+            return self._packed_cache_val
+
+        n_groups = W_bits // gcols
+        bytes_per_group = gcols // 8
+        used_bits_per_group = bytes_per_group * 8
+
+        grouped = self.__data[:, :n_groups * gcols].reshape(H_bits, n_groups, gcols)
+        grouped_bytes = grouped[:, :, :used_bits_per_group].reshape(H_bits, n_groups * bytes_per_group, 8)
+        if self.config.inverted:
+            grouped_bytes = ~grouped_bytes
+
+        bitorder = 'little' if self.config.LSB_Mode else 'big'
+        packed = numpy.packbits(grouped_bytes, axis=2, bitorder=bitorder).squeeze(axis=2)
+
+        group_bases = (numpy.arange(n_groups, dtype=numpy.int32) * gcols)[:, None]
+        byte_offsets = (numpy.arange(bytes_per_group, dtype=numpy.int32) * 8)[None, :]
+        byte_bit_x = (group_bases + byte_offsets).ravel()
+
+        self._packed_cache_key = key
+        self._packed_cache_val = (packed, byte_bit_x)
+        return self._packed_cache_val
+
+    def get_bit_dirty_rect(self, bit_xy):
+        bx, by = bit_xy
+        if not (0 <= bx < self.bit_width and 0 <= by < self.bit_height):
+            return None
+        geom = self.get_grid_geometry()
+        cx = int(geom['mg_x'][by, bx])
+        cy = int(geom['mg_y'][by, bx])
+        pad = int(self.config.radius) + max(0, int(self.config.dilate)) + 8
+        x0, y0 = cx - pad, cy - pad
+        x1, y1 = cx + pad, cy + pad
+
+        if self.config.img_display_data and self.group_cols >= 8:
+            gcols = self.group_cols
+            group_idx = bx // gcols
+            in_group = bx % gcols
+            byte_idx = in_group // 8
+            if group_idx < (self.bit_width // gcols) and byte_idx < (gcols // 8):
+                byte_bx = group_idx * gcols + byte_idx * 8
+                tx = int(geom['mg_x'][by, byte_bx])
+                ty = int(geom['mg_y'][by, byte_bx])
+                char_px = max(12, int(26 * self.config.font_size))
+                n_chars = 8 if self.config.img_display_binary else 2
+                x0 = min(x0, tx - 4)
+                y0 = min(y0, ty - char_px - 6)
+                x1 = max(x1, tx + char_px * n_chars + 12)
+                y1 = max(y1, ty + 10)
+        return (x0, y0, x1 - x0, y1 - y0)
 
     def shift_xy(self, dx, dy):
         """Move data points a relative amount relative to existing image. Used to align an old project to a new image"""
-        # self.redraw()
         for line in self._grid_lines_v:
              line.start += dx
              line.end += dx
         for line in self._grid_lines_h:
              line.start += dy
              line.end += dy
+        self._invalidate_geometry()
+        if self.config.nor_mask_mode:
+             self.update_nor_errors()
 
     def __parse_grid_bit_data(self, data):
         if isinstance(data, list):
             try:
                 data = "".join(data)
-            except Exception as e:
+            except Exception:
                 print("File 'data' field is in unknown format. Ignoring.")
                 return False
         if not isinstance(data, str):
-            print("File 'data' field is incompatible type '%s'. Ignoring." %\
-                  str(type(data)))
+            print("File 'data' field is incompatible type '%s'. Ignoring." % str(type(data)))
             return False
-        if (self.bit_height*self.bit_width) != len(data):
+        expected_len = self.bit_height * self.bit_width
+        if expected_len != len(data):
             print("Data length (%d) is different than the number of "
                   "grid intersections (%d). Ignoring data" %
-                  (len(data), self.bit_height*self.bit_width))
+                  (len(data), expected_len))
             return False
-        if set(data).difference({'0', '1'}):
-            print("File 'data' contains not 0/1 characters: %s." %\
-                  set(data).difference({'0', '1'}))
+        raw = numpy.frombuffer(data.encode('latin1'), dtype=numpy.uint8)
+        valid_mask = (raw == ord('0')) | (raw == ord('1'))
+        if not numpy.all(valid_mask):
+            bad_chars = set(data).difference({'0', '1'})
+            print("File 'data' contains not 0/1 characters: %s." % bad_chars)
             return False
 
-        bit_iter = (bit == '1' for bit in data)
-        for bit_x in range(self.bit_width):
-            for bit_y in range(self.bit_height):
-                self.set_data(BitXY(bit_x, bit_y), next(bit_iter))
+        # JSON data is stored column-major (outer bit_x, inner bit_y)
+        if expected_len > 0:
+            self.__data = (raw == ord('1')).reshape((self.bit_width, self.bit_height)).T.copy()
+        self._mark_data_changed()
         return True
 
     def _calculate_grid_intersections(self):
-        # Arrays of start/end
-        Vs = numpy.array([l.start for l in self._grid_lines_v])
-        Ve = numpy.array([l.end for l in self._grid_lines_v])
-        Hs = numpy.array([l.start for l in self._grid_lines_h])
-        He = numpy.array([l.end for l in self._grid_lines_h])
-        
-        H, W = self.img_height, self.img_width
-        
-        # Avoid division by zero if no lines
-        if len(Vs) == 0: Vs = numpy.zeros(0)
-        if len(Ve) == 0: Ve = numpy.zeros(0)
-        if len(Hs) == 0: Hs = numpy.zeros(0)
-        if len(He) == 0: He = numpy.zeros(0)
-
-        # Broadcast to proper shapes
-        # dv: (1, Nc), dh: (Nr, 1)
-        dv = ((Ve - Vs) / H).reshape(1, -1) if H > 0 else numpy.zeros((1, len(Vs)))
-        dh = ((He - Hs) / W).reshape(-1, 1) if W > 0 else numpy.zeros((len(Hs), 1))
-        
-        Vs = Vs.reshape(1, -1)
-        Hs = Hs.reshape(-1, 1)
-        
-        # x = (Vs + dv*Hs) / (1 - dv*dh)
-        # y = Hs + dh * x
-        
-        denom = 1.0 - dv * dh
-        # Handle parallel case safety (though unlikely to be exactly 0 unless perfectly diagonal vs diagonal)
-        denom[numpy.abs(denom) < 1e-9] = 1.0 
-        
-        grid_x = (Vs + dv * Hs) / denom
-        grid_y = Hs + dh * grid_x
-        
-        return grid_x.astype(int), grid_y.astype(int)
+        geom = self.get_grid_geometry()
+        return geom['mg_x'], geom['mg_y']
 
     def redraw_grid(self, viewport=None, fast=False):
         if not self.grid_dirty and viewport is None:
@@ -324,10 +454,12 @@ class Rompar(object):
              vw = min(self.img_width - vx, int(vw))
              vh = min(self.img_height - vy, int(vh))
              self.img_grid[vy:vy+vh, vx:vx+vw] = 0
-             self.img_peephole[vy:vy+vh, vx:vx+vw] = 0
+             if self.config.img_display_peephole:
+                 self.img_peephole[vy:vy+vh, vx:vx+vw] = 0
         else:
              self.img_grid.fill(0)
-             self.img_peephole.fill(0)
+             if self.config.img_display_peephole:
+                 self.img_peephole.fill(0)
 
         t = time.time()
         
@@ -417,6 +549,10 @@ class Rompar(object):
 
         t = time.time()
         
+        if fast:
+            self.grid_dirty = False
+            return
+
         # Calculate intersection points
         mg_x, mg_y = self._calculate_grid_intersections()
         
@@ -508,117 +644,66 @@ class Rompar(object):
              if grid_white is not None: grid_white &= viewport_mask
              if grid_red is not None: grid_red &= viewport_mask
         else:
-             viewport_mask = numpy.ones(mg_x.shape, dtype=bool) # for peephole filtering
-             
-        # Prepare Peephole (All points)
-        # We need (x, y) pairs for all grid points
-        # mg_x, mg_y are (H_grid, W_grid) arrays of coordinates
-        # Filter by viewport mask for efficient peephole drawing
-        # Flatten and convert to python list for fast iteration
-        
-        # Optimization: use viewport_mask on mg_x/mg_y before ravel
-        all_x = mg_x[viewport_mask].ravel().tolist()
-        all_y = mg_y[viewport_mask].ravel().tolist()
-        
-        # Draw Peephole loops
-        # radius + 1
-        pr = int(self.config.radius) + 1
-        
-        # Use zip for fast iteration
-        for x, y in zip(all_x, all_y):
-            cv.circle(self.img_peephole, (x, y), pr, WHITE, -1)
+             viewport_mask = numpy.ones(mg_x.shape, dtype=bool)
 
-        # Draw Colors
-        # Define drawing properties
+        if self.config.img_display_peephole:
+            all_x = mg_x[viewport_mask].ravel().tolist()
+            all_y = mg_y[viewport_mask].ravel().tolist()
+            pr = int(self.config.radius) + 1
+            for x, y in zip(all_x, all_y):
+                cv.circle(self.img_peephole, (x, y), pr, WHITE, -1)
+
         rad = int(self.config.radius)
         thick = 2
-        
-        def draw_subset(xs, ys, color, radius, thickness, img):
-            # Inner loop in python is the bottleneck
-            # Splitting it across threads helps if GIL allows cv.circle to run
-            # OpenCV's bind functions often give up GIL
+        dilate_val = self.config.dilate
+        erode_val = int(self.config.erode)
+
+        def draw_subset(xs, ys, color, radius, thickness, img, dilate=0, erode=0):
             for x, y in zip(xs, ys):
                 cv.circle(img, (x, y), radius, color, thickness)
-        
-        # with concurrent.futures.ThreadPoolExecutor(max_workers=self.config.threads) as executor:
-        # Re-use executor to save thread creation time
-        if True: 
-            executor = self.executor
-            futures = []
-            
-            # Process each color group
-            # Process each color group
-            # Separate NOR errors if any
-            grid_nor_err = None
-            if self.nor_errors:
-                 # Create mask for NOR errors
-                 grid_nor_err = numpy.zeros(data_state.shape, dtype=bool)
-                 # Populate mask from set logic (slow?) or iterate set
-                 # Better to iterate errors separately or subtract from regular masks?
-                 # If error, it should probably override normal color (Green/Blue/Red/White) or be Cyan.
-                 # Let's iterate errors separately.
-                 pass
+                if dilate > 0:
+                     cv.circle(img, (x, y), radius + dilate, color, 1)
+                if erode > 0:
+                     cv.circle(img, (x, y), max(1, radius - erode), color, 1)
 
-            # Update masks for NOR errors?
-            # Actually, let's just draw NOR errors AT THE END (or instead of others).
-            # If a bit is in NOR errors, we want it explicitly COLORED.
-            # But the bit is ALSO in grid_green or grid_blue.
-            # So we should REMOVE it from those?
-            if self.config.nor_mask_mode and self.nor_errors:
-                 # It's expensive to iterate set and update mask every time?
-                 # self.nor_errors contains BitXY objects.
-                 # Let's handle it by creating a tuple list logic.
-                 # Or just rebuild a mask for errors.
-                 err_mask = numpy.zeros(data_state.shape, dtype=bool)
-                 for b in self.nor_errors:
-                      if 0 <= b.x < data_state.shape[1] and 0 <= b.y < data_state.shape[0]:
-                           err_mask[b.y, b.x] = True
-                 
-                 # Remove from others
-                 if grid_blue is not None: grid_blue &= ~err_mask
-                 if grid_green is not None: grid_green &= ~err_mask
-                 if grid_red is not None: grid_red &= ~err_mask
-                 if grid_white is not None: grid_white &= ~err_mask
-            
-                 # Add to list
-                 pass # Will handle in loop construction below
+        futures = []
+        err_mask = None
+        if self.config.nor_mask_mode and self.nor_error_mask.shape == data_state.shape and numpy.any(self.nor_error_mask):
+             err_mask = self.nor_error_mask & viewport_mask
+             if grid_blue is not None: grid_blue &= ~err_mask
+             if grid_green is not None: grid_green &= ~err_mask
+             if grid_red is not None: grid_red &= ~err_mask
+             if grid_white is not None: grid_white &= ~err_mask
 
-            layers = [(grid_blue, BLUE), (grid_green, GREEN), (grid_red, RED), (grid_white, WHITE)]
-            if self.config.nor_mask_mode and self.nor_errors:
-                 layers.append((err_mask, CYAN))
+        layers = [(grid_blue, BLUE), (grid_green, GREEN), (grid_red, RED), (grid_white, WHITE)]
+        if err_mask is not None:
+             layers.append((err_mask, CYAN))
 
-            for grid_mask, color in layers:
-                if grid_mask is None or not numpy.any(grid_mask):
-                    continue
-                
-                # Extract coordinates
-                # This numpy access is fast
-                xs = mg_x[grid_mask].ravel()
-                ys = mg_y[grid_mask].ravel()
-                
-                n_points = len(xs)
-                if n_points == 0: continue
-                
-                # Chunking
-                # Adjust chunks based on count
-                n_chunks = self.config.threads
-                if n_points < 100000: n_chunks = 1
-                
-                chunk_size = (n_points + n_chunks - 1) // n_chunks
-                
-                if n_chunks == 1:
-                     # Avoid threading overhead for single chunk
-                     draw_subset(xs.tolist(), ys.tolist(), color, rad, thick, self.img_grid)
-                else:
-                    for i in range(0, n_points, chunk_size):
-                        end = min(i + chunk_size, n_points)
-                        
-                        sub_x = xs[i:end].tolist()
-                        sub_y = ys[i:end].tolist()
-                        
-                        futures.append(executor.submit(draw_subset, sub_x, sub_y, color, rad, thick, self.img_grid))
-            
-            # Wait for all
+        for grid_mask, color in layers:
+            if grid_mask is None or not numpy.any(grid_mask):
+                continue
+
+            xs = mg_x[grid_mask].ravel()
+            ys = mg_y[grid_mask].ravel()
+            n_points = len(xs)
+            if n_points == 0:
+                continue
+
+            n_chunks = self.config.threads if n_points >= 100000 else 1
+            chunk_size = (n_points + n_chunks - 1) // n_chunks
+
+            if n_chunks == 1:
+                 draw_subset(xs.tolist(), ys.tolist(), color, rad, thick, self.img_grid, dilate_val, erode_val)
+            else:
+                if self.executor is None:
+                    self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.config.threads)
+                for i in range(0, n_points, chunk_size):
+                    end = min(i + chunk_size, n_points)
+                    futures.append(self.executor.submit(
+                        draw_subset, xs[i:end].tolist(), ys[i:end].tolist(),
+                        color, rad, thick, self.img_grid, dilate_val, erode_val))
+
+        if futures:
             concurrent.futures.wait(futures)
 
         self.grid_dirty = False
@@ -637,6 +722,12 @@ class Rompar(object):
         if self.config.img_display_grid:
             self.redraw_grid(viewport=viewport, fast=fast)
             cv.bitwise_or(img_display, self.img_grid, img_display)
+        elif self.config.img_display_peephole:
+            self.img_peephole.fill(0)
+            mg_x, mg_y = self._calculate_grid_intersections()
+            pr = int(self.config.radius) + 1
+            for x, y in zip(mg_x.ravel().tolist(), mg_y.ravel().tolist()):
+                cv.circle(self.img_peephole, (x, y), pr, WHITE, -1)
 
         if self.config.img_display_peephole:
             cv.bitwise_and(img_display, self.img_peephole, img_display)
@@ -654,210 +745,145 @@ class Rompar(object):
 
         return img_display
 
+    def _sample_box_sums(self, xs, ys, delta):
+        H, W = self.img_height, self.img_width
+        integ = self._target_integral
+        if delta < 1:
+            x0 = numpy.clip(xs, 0, W)
+            x1 = numpy.clip(xs + 1, 0, W)
+            y0 = numpy.clip(ys, 0, H)
+            y1 = numpy.clip(ys + 1, 0, H)
+        else:
+            x0 = numpy.clip(xs - delta, 0, W)
+            x1 = numpy.clip(xs + delta, 0, W)
+            y0 = numpy.clip(ys - delta, 0, H)
+            y1 = numpy.clip(ys + delta, 0, H)
+        counts = integ[y1, x1] - integ[y0, x1] - integ[y1, x0] + integ[y0, x0]
+        return counts.astype(numpy.int64) * 255
+
     def read_data(self, bit_pairs=None):
         process_redone = self.__process_target_image()
-        if process_redone or bit_pairs is None:
-            # Vectorized full update
-            bit_pairs = self.iter_bitxy()
-            
-            # maximum possible value if all pixels are set
-            maxval = (self.config.radius ** 2) * 255
-            thresh = (maxval / self.config.bit_thresh_div)
-            delta = int(self.config.radius // 2)
-            
-            print('read_data: computing (vectorized)')
-            
-            # Use boxFilter to sum pixels in window
-            # boxFilter sums if normalize=False
-            ksize = (delta * 2, delta * 2)
-            
-            # Handle edge case where radius/delta is small
-            if ksize[0] < 1: ksize = (1, 1)
-                
-            # Compute sum for every pixel
-            # ddepth=-1 means same depth as source (uint8), but sum can overflow uint8
-            # So we use CV_32S or CV_64F. Source is uint8.
-            sum_img = cv.boxFilter(self.img_target, cv.CV_32S, ksize, normalize=False, borderType=cv.BORDER_CONSTANT)
-            
-            # Now extract values at grid points
-            # We assume grid points are valid coordinates
-            # Note: boxFilter anchors at center. 
-            # Slice in original code: [y-delta : y+delta]. 
-            # Center of slicing window of size 2*delta is at 'delta' offset from top-left.
-            # Grid point is at 'y'.
-            # If window is [y-delta, y+delta], the center relative to y is 0 (if even size?).
-            # OpenCV boxFilter anchor default is (-1,-1) i.e. center.
-            # If ksize is even (2*delta), center is at (ksize-1)/2.
-            # Example delta=2, ksize=4. center index 1.5 -> 1 or 2.
-            # We need to match precise sum window. 
-            # Current code: y-delta to y+delta. Length 2*delta.
-            # Center of this range is y.
-            # So boxFilter centered at y should match.
-            
-            # Use advanced indexing to get all values at once
-            # bit_xy in bit_pairs gives us bit coordinates. 
-            # We need to map to img coordinates.
-            # But since we are iterating ALL bits (bit_pairs is basically all), 
-            # we can just use _grid_points.
-            
-            # To handle potential non-uniform grid or partial updates (if logic falls through),
-            # we should be careful. 
-            # But here we are in the "full update" block mostly.
-            # The optimization is most valuable for full update.
-            
-            # Construct meshgrid of coordinates
-            # Only valid if grid is uniform? No, iter_bitxy iterates all combinations.
-            # So we can use broadcasting.
-            # Construct meshgrid of coordinates using skewed lines
-            mg_x, mg_y = self._calculate_grid_intersections()
-            
-            if mg_x.size == 0:
-                return
-
-            # Map to integer coordinates (they should be ints already)
-            
-            # Validate bounds
-            h, w = self.img_shape[:2]
-            grid_x_safe = numpy.clip(mg_x, 0, w-1)
-            grid_y_safe = numpy.clip(mg_y, 0, h-1)
-            
-            # Extract sums
-            # Note: we are assigning to self.__data which is (bit_height, bit_width)
-            # self.__data[y, x] corresponds to grid_y[y], grid_x[x]
-            
-            try:
-                # If we have full mesh arrays, directly indexing works
-                values = sum_img[grid_y_safe, grid_x_safe]
-                
-                # values is (grid_h, grid_w, channels) e.g. (240, 256, 3)
-                # We need scalar sum per grid point.
-                if len(values.shape) == 3:
-                     # Sum across channels
-                     values = values.sum(axis=2)
-                
-                # Check threshold
-                new_data = values > thresh
-                
-                # Update __data
-                # We can assign directly since we processed the full grid
-                self.__data[:] = new_data
-                self.data_dirty = True
-                self.grid_dirty = True
-                
-            except Exception as e:
-                print(f"Vectorized read_data failed: {e}. Falling back to iterative.")
-                # Fallback logic could go here or we re-raise
-                # Let's revert to iterative if this fails to be safe, easier to just copy-paste original loop
-                # Re-using original loop code below for non-full update anyway
-                bit_pairs = self.iter_bitxy() # Reset iterator
-                for bit_xy in bit_pairs:
-                    img_xy = self.bitxy_to_imgxy(bit_xy)
-                    datasub = self.img_target[img_xy.y - delta:img_xy.y + delta,
-                                              img_xy.x - delta:img_xy.x + delta]
-                    value = datasub.sum(dtype=int)
-                    self.set_data(bit_xy, value > thresh)
-            return
-
-        # Partial update logic (iterative)
         maxval = (self.config.radius ** 2) * 255
-        thresh = (maxval / self.config.bit_thresh_div)
+        thresh = maxval / self.config.bit_thresh_div
         delta = int(self.config.radius // 2)
 
-        print('read_data: computing (partial)')
-        for bit_xy in bit_pairs:
-            img_xy = self.bitxy_to_imgxy(bit_xy)
-            datasub = self.img_target[img_xy.y - delta:img_xy.y + delta,
-                                      img_xy.x - delta:img_xy.x + delta]
-            value = datasub.sum(dtype=int)
-            self.set_data(bit_xy, value > thresh)
-            
+        if self.__data.shape != (self.bit_height, self.bit_width):
+            self.__data = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        if self.nor_error_mask.shape != (self.bit_height, self.bit_width):
+            self.nor_error_mask = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+
+        mg_x, mg_y = self._calculate_grid_intersections()
+        if mg_x.size == 0:
+            return
+
+        if process_redone or bit_pairs is None:
+            values = self._sample_box_sums(mg_x, mg_y, delta)
+            self.__data[:] = (values > thresh)
+            self._mark_data_changed()
+            if self.config.nor_mask_mode:
+                self.update_nor_errors()
+            return
+
+        pairs = list(bit_pairs)
+        if not pairs:
+            return
+        arr = numpy.asarray(pairs, dtype=numpy.int32)
+        bxs = arr[:, 0]
+        bys = arr[:, 1]
+        valid = (bxs >= 0) & (bxs < self.bit_width) & (bys >= 0) & (bys < self.bit_height)
+        bxs, bys = bxs[valid], bys[valid]
+        if bxs.size == 0:
+            return
+
+        values = self._sample_box_sums(mg_x[bys, bxs], mg_y[bys, bxs], delta)
+        self.__data[bys, bxs] = (values > thresh)
+        self._mark_data_changed()
+
         if self.config.nor_mask_mode:
-            self.update_nor_errors()
+            self.update_nor_errors((bxs, bys))
 
     def get_region_sum(self, img_xy, radius):
-        delta = int(radius // 2)
-        if delta < 1: delta = 1
-        
-        # Clamp coordinates
-        x, y = img_xy
-        x0 = max(0, x - delta)
-        y0 = max(0, y - delta)
-        x1 = min(self.img_width, x + delta)
-        y1 = min(self.img_height, y + delta)
-        
-        if x0 >= x1 or y0 >= y1: return 0
-        
-        datasub = self.img_target[y0:y1, x0:x1] # y, x
-        return datasub.sum(dtype=int)
+        delta = max(1, int(radius // 2))
+        x, y = int(img_xy[0]), int(img_xy[1])
+        H, W = self.img_height, self.img_width
+        x0 = max(0, min(W, x - delta))
+        y0 = max(0, min(H, y - delta))
+        x1 = max(0, min(W, x + delta))
+        y1 = max(0, min(H, y + delta))
+        if x0 >= x1 or y0 >= y1:
+            return 0
+        integ = self._target_integral
+        count = int(integ[y1, x1] - integ[y0, x1] - integ[y1, x0] + integ[y0, x0])
+        return count * 255
 
     def check_nor_error(self, bit_xy):
-        if not self.config.nor_mask_mode: 
+        if not self.config.nor_mask_mode:
              return
-             
-        # Get Primary Value
-        try:
-             primary_val = self.get_data(bit_xy)
-        except IndexError:
+        bx, by = bit_xy
+        if not (0 <= bx < self.bit_width and 0 <= by < self.bit_height):
              return
-             
-        # Calculate Secondary Position
+        if self.nor_error_mask.shape != self.__data.shape:
+             self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+
+        primary_val = bool(self.__data[by, bx])
         img_xy = self.bitxy_to_imgxy(bit_xy)
         offset = int(self.config.radius * self.config.nor_offset_factor)
-        sec_xy = ImgXY(img_xy.x + offset, img_xy.y)
-        
-        # Calculate Secondary Value
-        # Should we use same threshold ratio?
-        # Assuming secondary bit behaves like primary.
+        sec_xy = (img_xy.x + offset, img_xy.y)
+
         sec_radius = self.config.radius * self.config.nor_radius_factor
-        
-        maxval = (sec_radius ** 2) * 255
-        thresh = (maxval / self.config.bit_thresh_div) * 1.5 # Heuristic adjustment? Or keep same.
-        # User didn't specify different threshold. Let's stick to strict same logic but scaled by radius area.
-        # Actually maxval is proportional to radius^2.
-        
-        # Recalculate maxval based on integer delta box size actually used
-        delta = int(sec_radius // 2)
-        if delta < 1: delta = 1
-        # Area = (2*delta)^2 approx. 
-        # get_region_sum uses actual calc.
-        
+        delta = max(1, int(sec_radius // 2))
         val_sum = self.get_region_sum(sec_xy, sec_radius)
-        # Threshold:
-        # bit_thresh_div 10 => 1/10th of max brightness on average?
-        # Max sum = area * 255.
-        actual_area = (2*delta) * (2*delta) # Roughly, considering clamping it might be smaller but ignore edge cases for thresh
-        max_possible = actual_area * 255
-        thresh = max_possible / self.config.bit_thresh_div
-        
+        thresh = ((2 * delta) * (2 * delta) * 255) / self.config.bit_thresh_div
         sec_val = val_sum > thresh
-        
-        # NOR Logic: Primary and Secondary should be OPPOSITE.
-        # If they are EQUAL, it is an error.
-        
-        # Special case: Handling manual toggle vs auto read.
-        # If user toggled primary, we check consistentcy.
-        if primary_val == sec_val:
-             self.nor_errors.add(bit_xy)
-        else:
-             self.nor_errors.discard(bit_xy)
+        self.nor_error_mask[by, bx] = (primary_val == sec_val)
 
     def update_nor_errors(self, bit_pairs=None):
-         if not self.config.nor_mask_mode:
-              self.nor_errors.clear()
-              return
+        if self.nor_error_mask.shape != self.__data.shape:
+             self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
 
-         if bit_pairs is None:
-              self.nor_errors.clear()
-              bit_pairs = self.iter_bitxy()
-         
-         # TODO: Vectorize this?
-         # For now iterative is fine, might be slow on huge ROMs.
-         for bit_xy in bit_pairs:
-              self.check_nor_error(bit_xy)
+        if not self.config.nor_mask_mode:
+             self.nor_error_mask.fill(False)
+             self.grid_dirty = True
+             return
+
+        mg_x, mg_y = self._calculate_grid_intersections()
+        if mg_x.size == 0:
+             self.nor_error_mask.fill(False)
+             return
+
+        offset = int(self.config.radius * self.config.nor_offset_factor)
+        sec_radius = self.config.radius * self.config.nor_radius_factor
+        delta = max(1, int(sec_radius // 2))
+        thresh = ((2 * delta) * (2 * delta) * 255) / self.config.bit_thresh_div
+
+        if bit_pairs is None:
+             val_sum = self._sample_box_sums(mg_x + offset, mg_y, delta)
+             sec_val = val_sum > thresh
+             self.nor_error_mask[:] = (self.__data == sec_val)
+             self.grid_dirty = True
+             return
+
+        if isinstance(bit_pairs, tuple) and len(bit_pairs) == 2 and isinstance(bit_pairs[0], numpy.ndarray):
+             bxs, bys = bit_pairs
+        else:
+             pairs = list(bit_pairs)
+             if not pairs:
+                  return
+             arr = numpy.asarray(pairs, dtype=numpy.int32)
+             bxs, bys = arr[:, 0], arr[:, 1]
+             valid = (bxs >= 0) & (bxs < self.bit_width) & (bys >= 0) & (bys < self.bit_height)
+             bxs, bys = bxs[valid], bys[valid]
+        if bxs.size == 0:
+             return
+
+        val_sum = self._sample_box_sums(mg_x[bys, bxs] + offset, mg_y[bys, bxs], delta)
+        sec_val = val_sum > thresh
+        self.nor_error_mask[bys, bxs] = (self.__data[bys, bxs] == sec_val)
+        self.grid_dirty = True
 
     def get_pixel(self, img_xy):
         img_x, img_y = img_xy
-        return self.img_target[img_y, img_x].sum()
+        return int(self.img_target_mask[img_y, img_x])
 
     def write_data_as_txt(self, f):
         for bit_y in range(self.bit_height):
@@ -871,23 +897,17 @@ class Rompar(object):
             f.write('\n') # Newline afer every row
 
     def load_txt_data(self, f):
-        def gen_bits():
-            while True:
-                c = f.read(1)
-                if not c:
-                    return
-                if c in "01":
-                    yield c
-
-        bits = ''.join([c for c in gen_bits()])
+        content = f.read()
+        raw = numpy.frombuffer(content.encode('latin1'), dtype=numpy.uint8)
+        bits = raw[(raw == ord('0')) | (raw == ord('1'))]
         assert len(bits) == self.bit_n, "Wanted %u bits (%uw x %uh) but got %u bits" % (
                 self.bit_n, self.bit_width, self.bit_height, len(bits))
 
-        biti = 0
-        for bit_y in range(self.bit_height):
-            for bit_x in range(self.bit_width):
-                self.set_data(BitXY(bit_x, bit_y), bits[biti] == "1")
-                biti += 1
+        if self.bit_n > 0:
+            self.__data = (bits == ord('1')).reshape((self.bit_height, self.bit_width)).copy()
+        self._mark_data_changed()
+        if self.config.nor_mask_mode:
+            self.update_nor_errors()
 
     def dump_grid_configuration(self, grid_dir_path):
         config = dict(self.config.__dict__)
@@ -896,16 +916,11 @@ class Rompar(object):
         # Store the img path relative to the grid file
         img_fn_rel = os.path.relpath(str(self.img_fn), str(grid_dir_path))
 
-        # XXX: this first cut is partly due to ease of converting old DB
-        # Try to move everything non-volatile into config object
+        # Column-major ("1"/"0" with outer bit_x, inner bit_y)
+        col_major_bits = numpy.where(self.__data.T.ravel(), '1', '0').tolist()
         j = {
-            # Increment major when a fundamentally breaking change occurs
-            # minor reserved for now, but could be used for non-breaking
             'version': (1, 1),
-            #'grid_intersections': list(self.iter_grid_intersections()),
-            'data': ["1" if self.get_data(BitXY(bit_x, bit_y)) else "0"
-                     for bit_x in range(self.bit_width)
-                     for bit_y in range(self.bit_height)],
+            'data': col_major_bits,
             'grid_points_x': [l.to_json() for l in self._grid_lines_v],
             'grid_points_y': [l.to_json() for l in self._grid_lines_h],
             'fn': config,
@@ -924,141 +939,103 @@ class Rompar(object):
         self.__process_cache = new_cache_value
 
         t = time.time()
-        cv.dilate(self.img_target, (3,3))
-        cv.threshold(self.img_original, self.config.pix_thresh_min,
-                     0xff, cv.THRESH_BINARY, self.img_target)
-        cv.bitwise_and(self.img_target, (0, 0, 255), self.img_target)
-        if self.config.dilate:
-            cv.dilate(self.img_target, (3,3))
-        if self.config.erode:
-            cv.erode(self.img_target, (3,3))
-        print("process_image time", time.time()-t)
+        # Threshold only the Red channel (equivalent to BGR threshold & (0, 0, 255), 3x faster & 1/3 RAM)
+        _, mask = cv.threshold(self.img_original[:, :, 2], self.config.pix_thresh_min,
+                               0xff, cv.THRESH_BINARY)
+        if self.config.dilate > 0:
+            mask = cv.dilate(mask, None, iterations=int(self.config.dilate))
+        if self.config.erode > 0.0:
+            mask = cv.erode(mask, None, iterations=int(self.config.erode))
+
+        self.img_target_mask = mask
+        self._img_target_3ch = None
+        self._target_integral = cv.integral((mask >> 7), sdepth=cv.CV_32S)
+        self.target_version += 1
+
+        print("process_image time", time.time() - t)
         return True
 
     def _get_intersection(self, v_idx, h_idx):
         if not (0 <= v_idx < len(self._grid_lines_v)) or \
            not (0 <= h_idx < len(self._grid_lines_h)):
              return (0, 0)
-             
+        if self._geom_cache is not None:
+             mg_x = self._geom_cache['mg_x']
+             mg_y = self._geom_cache['mg_y']
+             return int(mg_x[h_idx, v_idx]), int(mg_y[h_idx, v_idx])
+
         v = self._grid_lines_v[v_idx]
         h = self._grid_lines_h[h_idx]
         H, W = self.img_height, self.img_width
-        
         dv = (v.end - v.start) / H if H else 0
         dh = (h.end - h.start) / W if W else 0
-        
         denom = 1.0 - dv * dh
-        if abs(denom) < 1e-9: denom = 1.0
-        
+        if abs(denom) < 1e-9:
+             denom = 1.0
         x = (v.start + dv * h.start) / denom
         y = h.start + dh * x
         return int(x), int(y)
 
     def bitx_to_imgx(self, bit_x):
-        if (0 > bit_x >= self.bit_width):
-            raise IndexError("Bit x-coodrinate (%d) out of range"%bit_x)
-        # Return start point as approximation or top-edge x
+        if not (0 <= bit_x < self.bit_width):
+            raise IndexError("Bit x-coordinate (%d) out of range" % bit_x)
         return int(self._grid_lines_v[bit_x].start)
 
     def bity_to_imgy(self, bit_y):
-        if (0 > bit_y >= self.bit_width):
-            raise IndexError("Bit y-coodrinate (%d) out of range"%bit_y)
+        if not (0 <= bit_y < self.bit_height):
+            raise IndexError("Bit y-coordinate (%d) out of range" % bit_y)
         return int(self._grid_lines_h[bit_y].start)
 
     def bitxy_to_imgxy(self, bit_xy):
         bit_x, bit_y = bit_xy
-        if (0 > bit_x >= self.bit_width) or \
-           (0 > bit_y >= self.bit_height):
-            raise IndexError("Bit coodrinate (%d, %d) out of range"%bit_xy)
+        if not (0 <= bit_x < self.bit_width) or not (0 <= bit_y < self.bit_height):
+            raise IndexError("Bit coordinate (%d, %d) out of range" % bit_xy)
         x, y = self._get_intersection(bit_x, bit_y)
         return ImgXY(x, y)
 
     def imgxy_to_bitxy(self, img_xy, autocenter=True):
         img_x, img_y = img_xy
-        if (0 > img_x >= self.img_width) or (0 > img_y >= self.img_height):
-            raise IndexError("Image coodrinate (%d, %d) out of range"%img_xy)
+        if not (0 <= img_x < self.img_width) or not (0 <= img_y < self.img_height):
+            raise IndexError("Image coordinate (%d, %d) out of range" % img_xy)
+
+        geom = self.get_grid_geometry()
+        Vs, Ve = geom['v_starts'], geom['v_ends']
+        Hs, He = geom['h_starts'], geom['h_ends']
+        if Vs.size == 0 or Hs.size == 0:
+            raise IndexError("No grid lines defined")
+
+        H, W = self.img_height, self.img_width
+        lx = Vs + (Ve - Vs) * (img_y / H) if H else Vs
+        ly = Hs + (He - Hs) * (img_x / W) if W else Hs
 
         if autocenter:
-            delta = self.config.radius / 2
-            # Minimum tolerance of 5 pixels to assist clicking small radii
-            delta = max(delta, 5)
-            H, W = self.img_height, self.img_width
-            
-            # Find closest V-line
-            found_x = -1
-            for bit_x, l in enumerate(self._grid_lines_v):
-                # Calculate x at this y
-                lx = l.get_at(img_y, H)
-                if (lx - delta) <= img_x <= (lx + delta):
-                    found_x = bit_x
-                    break
-            
-            if found_x == -1:
-                 raise IndexError("No bit near image coordinate (%d, %d)"%img_xy)
-
-            # Find closest H-line
-            found_y = -1
-            for bit_y, l in enumerate(self._grid_lines_h):
-                # Calculate y at this x
-                ly = l.get_at(img_x, W)
-                if (ly - delta) <= img_y <= (ly + delta):
-                    found_y = bit_y
-                    break
-            
-            if found_y == -1:
-                 raise IndexError("No bit near image coordinate (%d, %d)"%img_xy)
-                 
-            return BitXY(found_x, found_y)
+            delta = max(self.config.radius / 2.0, 5.0)
+            hits_x = numpy.flatnonzero(numpy.abs(lx - img_x) <= delta)
+            if hits_x.size == 0:
+                raise IndexError("No bit near image coordinate (%d, %d)" % img_xy)
+            hits_y = numpy.flatnonzero(numpy.abs(ly - img_y) <= delta)
+            if hits_y.size == 0:
+                raise IndexError("No bit near image coordinate (%d, %d)" % img_xy)
+            # Pick closest line among hits (or first hit)
+            best_x = int(hits_x[numpy.argmin(numpy.abs(lx[hits_x] - img_x))])
+            best_y = int(hits_y[numpy.argmin(numpy.abs(ly[hits_y] - img_y))])
+            return BitXY(best_x, best_y)
         else:
-             # Find closest index based on start points (approx)
-             # Or better: find interval? 
-             # For Edit Mode, we need closest line to click.
-             # This function is used for Toggling Data too.
-             # If exact match required, this is hard.
-             # The 'else' block was using .index(img_x).
-             # It implies exact match on grid line coordinate?
-             # Probably never reached or useful only if clicking EXACTLY on line?
-             # Let's approximate using starts.
-             # Or better, iterate and find closest line.
-             
-             best_x = -1
-             min_dist_x = 9999
-             for i, l in enumerate(self._grid_lines_v):
-                  dist = abs(l.get_at(img_y, self.img_height) - img_x)
-                  if dist < min_dist_x:
-                       min_dist_x = dist
-                       best_x = i
-             
-             # Metric for 'exact' match? < 1 pixel?
-             if min_dist_x > 2: # Tolerance
-                  pass 
-             
-             best_y = -1
-             min_dist_y = 9999
-             for i, l in enumerate(self._grid_lines_h):
-                  dist = abs(l.get_at(img_x, self.img_width) - img_y)
-                  if dist < min_dist_y:
-                       min_dist_y = dist
-                       best_y = i
-
-             return BitXY(best_x, best_y)
+            best_x = int(numpy.argmin(numpy.abs(lx - img_x)))
+            best_y = int(numpy.argmin(numpy.abs(ly - img_y)))
+            return BitXY(best_x, best_y)
 
     def get_data(self, bit_xy, inv=False):
         bit_x, bit_y = bit_xy
-        ret = self.__data[bit_y, bit_x]
-        return (not ret) if inv else (ret)
+        ret = bool(self.__data[bit_y, bit_x])
+        return (not ret) if inv else ret
 
     def set_data(self, bit_xy, val):
         bit_x, bit_y = bit_xy
         self.__data[bit_y, bit_x] = bool(val)
-        self.data_dirty = True
-        self.grid_dirty = True
-        self.data_dirty = True
-        self.grid_dirty = True
-        
+        self._mark_data_changed()
         if self.config.nor_mask_mode:
              self.check_nor_error(bit_xy)
-             
         return bool(val)
 
     def toggle_data(self, bit_xy):
@@ -1119,55 +1096,32 @@ class Rompar(object):
     def render_data_layer(self, img):
         if self.data_dirty:
             self.img_data_cache.fill(0)
-            for bit_y in range(self.bit_height):
-                for bit_column in range(self.bit_width // self.group_cols):
-                    for column_byte in range(self.group_cols // 8):
-                        byte = ''
-                        bit_group_x = bit_column*self.group_cols + column_byte*8
-                        for bit_x_offset in range(8):
-                            bit = self.get_data(BitXY(bit_group_x+bit_x_offset, bit_y),
-                                                inv=self.config.inverted)
-                            byte += "1" if bit else "0"
-                        if self.config.LSB_Mode:
-                            byte = byte[::-1]
-                        num = int(byte, 2)
-
-                        if self.config.img_display_binary:
-                            disp_data = format(num, '08b')
-                        else:
-                            disp_data = format(num, "02X")
-
-                        textcolor = WHITE
-                        if self.Search_HEX and self.Search_HEX.count(num):
-                            textcolor = YELLOW
-
+            packed, byte_bit_x = self.get_packed_bytes()
+            if packed.size > 0:
+                mg_x, mg_y = self._calculate_grid_intersections()
+                lut = _BIN_LUT if self.config.img_display_binary else _HEX_LUT
+                search_set = set(self.Search_HEX) if self.Search_HEX else None
+                font_size = self.config.font_size
+                for bit_y in range(packed.shape[0]):
+                    row_vals = packed[bit_y]
+                    row_x = mg_x[bit_y, byte_bit_x]
+                    row_y = mg_y[bit_y, byte_bit_x]
+                    for j in range(packed.shape[1]):
+                        num = int(row_vals[j])
+                        textcolor = YELLOW if (search_set and num in search_set) else WHITE
                         cv.putText(
                             self.img_data_cache,
-                            disp_data,
-                            self.bitxy_to_imgxy(BitXY(bit_group_x, bit_y)),
+                            str(lut[num]),
+                            (int(row_x[j]), int(row_y[j])),
                             cv.FONT_HERSHEY_SIMPLEX,
-                            self.config.font_size,
+                            font_size,
                             textcolor,
                             thickness=2)
             self.data_dirty = False
 
         if img is None:
-            # If no image provided, return copy of cache (or just cache?)
-            # Returning copy to be safe, though usage in render_image implies drawing ONTO img.
-            # But here we are asked to return img.
-            # If img was None, we create new.
             img = numpy.zeros(self.img_shape, numpy.uint8)
-        
-        # Composite the cached data layer onto the target image
-        # Since data layer is text on black (0) background, we can use add or bitwise_or if no overlap.
-        # Or copyto with mask? Simplest is add assuming no background.
-        # But wait, render_image calls it with img_display which has content.
-        # So we need to overlay.
-        # cv.putText draws with anti-aliasing usually, but on black background 
-        # it's just pixels.
-        # Let's use bitwise_or or add. Text is usually bright.
         cv.bitwise_or(img, self.img_data_cache, img)
-
         return img
 
     def render_annotate(self, img):
@@ -1233,14 +1187,11 @@ class Rompar(object):
         return False
 
     def _add_bit_column_internal(self, img_x):
-        # Check for duplicates based on start position approx?
         for l in self._grid_lines_v:
              if int(l.start) == int(img_x) and int(l.end) == int(img_x):
                   return None
 
         new_line = GridLine(img_x, img_x)
-        
-        # Insert sorted by start
         for i, l in enumerate(self._grid_lines_v):
             if img_x < l.start:
                 self._grid_lines_v.insert(i, new_line)
@@ -1249,9 +1200,15 @@ class Rompar(object):
             i = len(self._grid_lines_v)
             self._grid_lines_v.append(new_line)
 
-        self.grid_dirty = True
-        self.__data = numpy.insert(self.__data, i, False, axis = 1)
-        self.read_data(((i, tmp_y) for tmp_y in range(self.bit_height)))
+        self._invalidate_geometry()
+        self.__data = numpy.insert(self.__data, i, False, axis=1)
+        if self.nor_error_mask.shape[0] == self.__data.shape[0]:
+            self.nor_error_mask = numpy.insert(self.nor_error_mask, i, False, axis=1)
+        else:
+            self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        self._mark_data_changed()
+        if self.bit_height > 0:
+            self.read_data([(i, tmp_y) for tmp_y in range(self.bit_height)])
         return i
 
     def add_bit_row(self, img_y):
@@ -1269,7 +1226,6 @@ class Rompar(object):
                   return None
 
         new_line = GridLine(img_y, img_y)
-
         for i, l in enumerate(self._grid_lines_h):
             if img_y < l.start:
                 self._grid_lines_h.insert(i, new_line)
@@ -1278,9 +1234,15 @@ class Rompar(object):
             i = len(self._grid_lines_h)
             self._grid_lines_h.append(new_line)
 
-        self.grid_dirty = True
-        self.__data = numpy.insert(self.__data, i, False, axis = 0)
-        self.read_data(((tmp_x, i) for tmp_x in range(self.bit_width)))
+        self._invalidate_geometry()
+        self.__data = numpy.insert(self.__data, i, False, axis=0)
+        if self.nor_error_mask.shape[1] == self.__data.shape[1]:
+            self.nor_error_mask = numpy.insert(self.nor_error_mask, i, False, axis=0)
+        else:
+            self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        self._mark_data_changed()
+        if self.bit_width > 0:
+            self.read_data([(tmp_x, i) for tmp_x in range(self.bit_width)])
         return i
 
     def del_bit_column(self, bit_x):
@@ -1295,21 +1257,29 @@ class Rompar(object):
     def _del_bit_column_internal(self, bit_x):
         if bit_x >= self.bit_width:
             return None
-        
+
         line = self._grid_lines_v[bit_x]
-        col_data = self.__data[:, bit_x].copy() # Copy essential? yes, deleting from array
+        col_data = self.__data[:, bit_x].copy()
 
         del self._grid_lines_v[bit_x]
-        self.__data = numpy.delete(self.__data, bit_x, axis = 1)
-        self.grid_dirty = True
-        self.data_dirty = True
+        self.__data = numpy.delete(self.__data, bit_x, axis=1)
+        if self.nor_error_mask.shape[1] > bit_x:
+            self.nor_error_mask = numpy.delete(self.nor_error_mask, bit_x, axis=1)
+        self._invalidate_geometry()
+        self._mark_data_changed()
         return (line, col_data)
 
     def _restore_bit_column_internal(self, idx, line, col_data):
         self._grid_lines_v.insert(idx, line)
         self.__data = numpy.insert(self.__data, idx, col_data, axis=1)
-        self.grid_dirty = True
-        self.data_dirty = True
+        if self.nor_error_mask.shape[0] == self.__data.shape[0]:
+            self.nor_error_mask = numpy.insert(self.nor_error_mask, idx, False, axis=1)
+        else:
+            self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        self._invalidate_geometry()
+        self._mark_data_changed()
+        if self.config.nor_mask_mode and self.bit_height > 0:
+            self.update_nor_errors([(idx, y) for y in range(self.bit_height)])
 
     def del_bit_row(self, bit_y):
         res = self._del_bit_row_internal(bit_y)
@@ -1326,18 +1296,26 @@ class Rompar(object):
 
         line = self._grid_lines_h[bit_y]
         row_data = self.__data[bit_y, :].copy()
-        
+
         del self._grid_lines_h[bit_y]
         self.__data = numpy.delete(self.__data, bit_y, axis=0)
-        self.grid_dirty = True
-        self.data_dirty = True
+        if self.nor_error_mask.shape[0] > bit_y:
+            self.nor_error_mask = numpy.delete(self.nor_error_mask, bit_y, axis=0)
+        self._invalidate_geometry()
+        self._mark_data_changed()
         return (line, row_data)
 
     def _restore_bit_row_internal(self, idx, line, row_data):
         self._grid_lines_h.insert(idx, line)
         self.__data = numpy.insert(self.__data, idx, row_data, axis=0)
-        self.grid_dirty = True
-        self.data_dirty = True
+        if self.nor_error_mask.shape[1] == self.__data.shape[1]:
+            self.nor_error_mask = numpy.insert(self.nor_error_mask, idx, False, axis=0)
+        else:
+            self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        self._invalidate_geometry()
+        self._mark_data_changed()
+        if self.config.nor_mask_mode and self.bit_width > 0:
+            self.update_nor_errors([(x, idx) for x in range(self.bit_width)])
 
     def sort_and_rebuild_grid(self, axis):
         """
@@ -1355,45 +1333,28 @@ class Rompar(object):
              sel_indices = self.selected_indices_h
              sel_line_attr = 'selected_line_h'
 
-        # Pack (line, data_slice, original_index)
         n = len(lines)
-        if n == 0: return {}
+        if n == 0:
+             return {}
 
-        packed = []
-        for i in range(n):
-             if axis == 1:
-                  d = self.__data[:, i].copy()
-             else:
-                  d = self.__data[i, :].copy()
-             packed.append((lines[i], d, i))
-        
-        # Sort by line start
-        packed.sort(key=lambda x: x[0].start)
-        
-        # Unpack
-        new_lines = []
-        new_data_list = []
-        idx_map = {}
-        
-        for new_i, (l, d, old_i) in enumerate(packed):
-             new_lines.append(l)
-             new_data_list.append(d)
-             idx_map[old_i] = new_i
-        
-        # Update State
+        order = sorted(range(n), key=lambda i: lines[i].start)
+        new_lines = [lines[old_i] for old_i in order]
+        idx_map = {old_i: new_i for new_i, old_i in enumerate(order)}
+
         if axis == 1:
              self._grid_lines_v = new_lines
-             self.__data = numpy.stack(new_data_list, axis=1) if new_data_list else self.__data
+             if self.__data.shape[1] == n:
+                 self.__data = self.__data[:, order]
+             if self.nor_error_mask.shape[1] == n:
+                 self.nor_error_mask = self.nor_error_mask[:, order]
         else:
              self._grid_lines_h = new_lines
-             self.__data = numpy.stack(new_data_list, axis=0) if new_data_list else self.__data
-             
-        # Remap selection
-        new_sel = set()
-        for old_i in sel_indices:
-             if old_i in idx_map:
-                  new_sel.add(idx_map[old_i])
-        
+             if self.__data.shape[0] == n:
+                 self.__data = self.__data[order, :]
+             if self.nor_error_mask.shape[0] == n:
+                 self.nor_error_mask = self.nor_error_mask[order, :]
+
+        new_sel = {idx_map[old_i] for old_i in sel_indices if old_i in idx_map}
         if axis == 1:
              self.selected_indices_v = new_sel
              old_v = getattr(self, sel_line_attr)
@@ -1404,7 +1365,11 @@ class Rompar(object):
              old_h = getattr(self, sel_line_attr)
              if old_h in idx_map:
                   setattr(self, sel_line_attr, idx_map[old_h])
-                  
+
+        self._invalidate_geometry()
+        self._mark_data_changed()
+        if self.config.nor_mask_mode:
+             self.update_nor_errors()
         return idx_map
 
     def move_bit_column(self, bit_x, new_img_x, relative=False, push_history=True):

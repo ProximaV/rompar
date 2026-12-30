@@ -10,6 +10,23 @@ class RomparGridView(QtWidgets.QGraphicsView):
     scene, as well as the keyboard modifiers."""
     sceneRightClicked = pyqtSignal(QPointF, int, name='sceneRightClicked')
 
+    def wheelEvent(self, event):
+        """Support Ctrl+Wheel cursor-anchored zoom while preserving normal wheel scrolling."""
+        if event.modifiers() & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta != 0:
+                factor = 1.15 if delta > 0 else (1.0 / 1.15)
+                cur_scale = self.transform().m11()
+                new_scale = cur_scale * factor
+                if 0.05 <= new_scale <= 32.0:
+                    old_anchor = self.transformationAnchor()
+                    self.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse)
+                    self.scale(factor, factor)
+                    self.setTransformationAnchor(old_anchor)
+            event.accept()
+            return
+        super(RomparGridView, self).wheelEvent(event)
+
     def mousePressEvent(self, event):
         """Dispatch a signal when right and left clicks occur in the display reion"""
         if event.button() == Qt.LeftButton:
