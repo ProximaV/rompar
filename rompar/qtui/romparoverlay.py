@@ -11,6 +11,7 @@ ARGB_GREEN = np.uint32(0xFF00FF00)
 ARGB_RED = np.uint32(0xFFFF0000)
 ARGB_WHITE = np.uint32(0xFFFFFFFF)
 ARGB_CYAN = np.uint32(0xFF00FFFF)
+ARGB_ORANGE = np.uint32(0xFFFF9B00)
 ARGB_BLACK = np.uint32(0xFF000000)
 ARGB_TRANSPARENT = np.uint32(0x00000000)
 
@@ -20,6 +21,7 @@ QCOLOR_RED = QtGui.QColor(255, 0, 0)
 QCOLOR_YELLOW = QtGui.QColor(255, 255, 0)
 QCOLOR_WHITE = QtGui.QColor(255, 255, 255)
 QCOLOR_CYAN = QtGui.QColor(0, 255, 255)
+QCOLOR_ORANGE = QtGui.QColor(255, 155, 0)
 
 
 class RomparOverlayItem(QtWidgets.QGraphicsItem):
@@ -328,6 +330,19 @@ class RomparOverlayItem(QtWidgets.QGraphicsItem):
                 m_green = m_green & inv_sel
                 m_blue = m_blue & inv_sel
 
+        m_orange = None
+        if getattr(cfg, 'show_low_confidence', True) and romp.low_conf_mask.shape == full_data.shape:
+            sub_low = romp.low_conf_mask[ix] & in_box
+            if np.any(sub_low):
+                m_orange = sub_low
+                inv_low = ~sub_low
+                m_blue = m_blue & inv_low
+                m_green = m_green & inv_low
+                if m_red is not None:
+                    m_red = m_red & inv_low
+                if m_white is not None:
+                    m_white = m_white & inv_low
+
         m_cyan = None
         if cfg.nor_mask_mode and romp.nor_error_mask.shape == full_data.shape:
             sub_err = romp.nor_error_mask[ix] & in_box
@@ -340,11 +355,14 @@ class RomparOverlayItem(QtWidgets.QGraphicsItem):
                     m_red = m_red & inv_err
                 if m_white is not None:
                     m_white = m_white & inv_err
+                if m_orange is not None:
+                    m_orange = m_orange & inv_err
 
         # Fast path 1: small point count (single-bit click dirty rect, scroll strip, or zoomed-in view)
         if n_vis <= 250 and rad > 0:
             painter.setBrush(QtCore.Qt.NoBrush)
             main_pen_w = 2.0 if (2.0 * lod >= 1.0) else 0.0
+            bold_pen_w = 3.0 if (3.0 * lod >= 1.0) else 0.0
             thin_pen_w = 1.0 if (1.0 * lod >= 1.0) else 0.0
             draw_dilate = (dilate_val > 0) and ((rad + dilate_val) * lod >= 3.0)
             draw_erode = (erode_val > 0) and (rad * lod >= 4.0)
@@ -353,18 +371,19 @@ class RomparOverlayItem(QtWidgets.QGraphicsItem):
             r_main = float(rad)
 
             qcolor_layers = [
-                (m_blue, QCOLOR_BLUE),
-                (m_green, QCOLOR_GREEN),
-                (m_red, QCOLOR_RED),
-                (m_white, QCOLOR_WHITE),
-                (m_cyan, QCOLOR_CYAN),
+                (m_blue, QCOLOR_BLUE, main_pen_w),
+                (m_green, QCOLOR_GREEN, main_pen_w),
+                (m_red, QCOLOR_RED, main_pen_w),
+                (m_white, QCOLOR_WHITE, main_pen_w),
+                (m_orange, QCOLOR_ORANGE, bold_pen_w),
+                (m_cyan, QCOLOR_CYAN, bold_pen_w),
             ]
-            for mask, qcol in qcolor_layers:
+            for mask, qcol, pw_cur in qcolor_layers:
                 if mask is None or not np.any(mask):
                     continue
                 xs = sub_x[mask].tolist()
                 ys = sub_y[mask].tolist()
-                painter.setPen(QtGui.QPen(qcol, main_pen_w))
+                painter.setPen(QtGui.QPen(qcol, pw_cur))
                 for x, y in zip(xs, ys):
                     painter.drawEllipse(QtCore.QPointF(float(x), float(y)), r_main, r_main)
                 if draw_dilate or draw_erode:
@@ -377,21 +396,23 @@ class RomparOverlayItem(QtWidgets.QGraphicsItem):
                             painter.drawEllipse(QtCore.QPointF(float(x), float(y)), r_ero, r_ero)
             return
 
-        # Fast path 2: vectorized 1D uint32 viewport stamp with automatic zoom LOD
+        # Fast path 2: vectorized 1D uint32 viewport stamp with automatic zoom LOD (strictly isotropic scale)
         sx0 = math.floor(rx0)
         sy0 = math.floor(ry0)
         sw = max(1.0, math.ceil(rx1) - sx0)
         sh = max(1.0, math.ceil(ry1) - sy0)
 
-        vp_w = max(1, min(4096, int(round(sw * lod))))
-        vp_h = max(1, min(4096, int(round(sh * lod))))
+        iso_scale = min(float(lod), 4096.0 / max(sw, sh, 1.0))
+        vp_w = max(1, int(round(sw * iso_scale)))
+        vp_h = max(1, int(round(sh * iso_scale)))
         scale_x = vp_w / sw
         scale_y = vp_h / sh
+        scale_r = 0.5 * (scale_x + scale_y)
 
-        px_rad = int(round(rad * scale_x))
-        px_thick = max(1, min(3, int(round(2.0 * scale_x))))
-        px_dilate = int(round((rad + dilate_val) * scale_x)) if (dilate_val > 0 and px_rad >= 3) else 0
-        px_erode = max(1, int(round(max(1, rad - erode_val) * scale_x))) if (erode_val > 0 and px_rad >= 4) else 0
+        px_rad = int(round(rad * scale_r))
+        px_thick = max(1, min(3, int(round(2.0 * scale_r))))
+        px_dilate = int(round((rad + dilate_val) * scale_r)) if (dilate_val > 0 and px_rad >= 3) else 0
+        px_erode = max(1, int(round(max(1, rad - erode_val) * scale_r))) if (erode_val > 0 and px_rad >= 4) else 0
 
         max_px_r = max(px_rad, px_dilate, 1) + px_thick + 1
         pad = max_px_r + 2
@@ -408,6 +429,7 @@ class RomparOverlayItem(QtWidgets.QGraphicsItem):
             (m_green, ARGB_GREEN),
             (m_red, ARGB_RED),
             (m_white, ARGB_WHITE),
+            (m_orange, ARGB_ORANGE),
             (m_cyan, ARGB_CYAN),
         ]
 
@@ -445,11 +467,12 @@ class RomparOverlayItem(QtWidgets.QGraphicsItem):
         sw = max(1.0, math.ceil(rx1) - sx0)
         sh = max(1.0, math.ceil(ry1) - sy0)
 
-        vp_w = max(1, min(4096, int(round(sw * lod))))
-        vp_h = max(1, min(4096, int(round(sh * lod))))
+        iso_scale = min(float(lod), 4096.0 / max(sw, sh, 1.0))
+        vp_w = max(1, int(round(sw * iso_scale)))
+        vp_h = max(1, int(round(sh * iso_scale)))
         scale_x = vp_w / sw
         scale_y = vp_h / sh
-        px_pr = max(1, int(round(pr * scale_x)))
+        px_pr = max(1, int(round(pr * 0.5 * (scale_x + scale_y))))
 
         pad = min(px_pr + 2, 64)
         buf_w = vp_w + 2 * pad

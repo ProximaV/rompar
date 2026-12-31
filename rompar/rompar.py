@@ -14,13 +14,16 @@ RED    = (0x00, 0x00, 0xff)
 YELLOW = (0x00, 0xff, 0xff)
 WHITE  = (0xff, 0xff, 0xff)
 CYAN   = (0xff, 0xff, 0x00)
+ORANGE = (0x00, 0x9b, 0xff)
 
 _HEX_LUT = numpy.array([f"{i:02X}" for i in range(256)])
 _BIN_LUT = numpy.array([f"{i:08b}" for i in range(256)])
 
 from .history import (History, Command, MoveColumnCommand, MoveRowCommand, 
                       ToggleBitCommand, AddColumnCommand, DeleteColumnCommand, 
-                      AddRowCommand, DeleteRowCommand)
+                      AddRowCommand, DeleteRowCommand, SetGridCommand)
+from .autogrid import (compute_tophat_and_integral, adaptive_classify_bits,
+                       auto_detect_rom_grid)
 
 
 ImgXY = namedtuple('ImgXY', ['x', 'y'])
@@ -165,6 +168,8 @@ class Rompar(object):
         # Full 3-channel overlay buffers are allocated lazily only if headless render_image() is called.
         self.img_target_mask = numpy.zeros(self.img_original.shape[:2], numpy.uint8)
         self._target_integral = None
+        self._tophat_cache_r = None
+        self._tophat_integral = None
         self._img_target_3ch = None
         self._img_grid = None
         self._img_peephole = None
@@ -178,12 +183,16 @@ class Rompar(object):
 
         self.__data = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
         self.nor_error_mask = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        self.low_conf_mask = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        self.bit_confidence = numpy.ones((self.bit_height, self.bit_width), dtype=numpy.float32)
 
         if not (grid_json and grid_json.get('data') and
                 self.__parse_grid_bit_data(grid_json['data'])):
             self.read_data()
-        elif self.config.nor_mask_mode:
-            self.update_nor_errors()
+        else:
+            self.refresh_confidence_scores()
+            if self.config.nor_mask_mode:
+                self.update_nor_errors()
 
     def load_json(self, grid_json, grid_dir_path):
         if self.img_fn is None:
@@ -667,6 +676,14 @@ class Rompar(object):
                      cv.circle(img, (x, y), max(1, radius - erode), color, 1)
 
         futures = []
+        low_mask = None
+        if self.config.show_low_confidence and self.low_conf_mask.shape == data_state.shape and numpy.any(self.low_conf_mask):
+             low_mask = self.low_conf_mask & viewport_mask
+             if grid_blue is not None: grid_blue &= ~low_mask
+             if grid_green is not None: grid_green &= ~low_mask
+             if grid_red is not None: grid_red &= ~low_mask
+             if grid_white is not None: grid_white &= ~low_mask
+
         err_mask = None
         if self.config.nor_mask_mode and self.nor_error_mask.shape == data_state.shape and numpy.any(self.nor_error_mask):
              err_mask = self.nor_error_mask & viewport_mask
@@ -674,8 +691,11 @@ class Rompar(object):
              if grid_green is not None: grid_green &= ~err_mask
              if grid_red is not None: grid_red &= ~err_mask
              if grid_white is not None: grid_white &= ~err_mask
+             if low_mask is not None: low_mask &= ~err_mask
 
         layers = [(grid_blue, BLUE), (grid_green, GREEN), (grid_red, RED), (grid_white, WHITE)]
+        if low_mask is not None:
+             layers.append((low_mask, ORANGE))
         if err_mask is not None:
              layers.append((err_mask, CYAN))
 
@@ -761,24 +781,103 @@ class Rompar(object):
         counts = integ[y1, x1] - integ[y0, x1] - integ[y1, x0] + integ[y0, x0]
         return counts.astype(numpy.int64) * 255
 
+    def _get_tophat_integral(self):
+        r_bucket = max(2, int(round(self.config.radius)) if self.config.radius else 4)
+        if self._tophat_integral is None or self._tophat_cache_r != r_bucket:
+            _, self._tophat_integral = compute_tophat_and_integral(self.img_original, r_bucket)
+            self._tophat_cache_r = r_bucket
+        return self._tophat_integral
+
+    def _ensure_aux_masks(self):
+        want = (self.bit_height, self.bit_width)
+        if self.__data.shape != want:
+            self.__data = numpy.zeros(want, dtype=bool)
+        if self.nor_error_mask.shape != want:
+            self.nor_error_mask = numpy.zeros(want, dtype=bool)
+        if self.low_conf_mask.shape != want:
+            self.low_conf_mask = numpy.zeros(want, dtype=bool)
+        if self.bit_confidence.shape != want:
+            self.bit_confidence = numpy.ones(want, dtype=numpy.float32)
+
+    def refresh_confidence_scores(self):
+        """Compute per-bit confidence scores without overwriting current bit values (e.g. after JSON load)."""
+        self._ensure_aux_masks()
+        mg_x, mg_y = self._calculate_grid_intersections()
+        if mg_x.size == 0:
+            return
+        th_integ = self._get_tophat_integral()
+        _, conf, low_mask, _ = adaptive_classify_bits(
+            th_integ, self._target_integral,
+            self.img_height, self.img_width,
+            mg_x, mg_y,
+            max(2, self.config.radius),
+            confidence_thresh=self.config.confidence_thresh,
+        )
+        self.bit_confidence[:] = conf
+        self.low_conf_mask[:] = low_mask
+        self.grid_dirty = True
+
+    def update_confidence_threshold(self):
+        """Re-apply confidence_thresh to cached bit_confidence without overwriting manual bit edits."""
+        self._ensure_aux_masks()
+        self.low_conf_mask[:] = self.bit_confidence < float(self.config.confidence_thresh)
+        self.grid_dirty = True
+
     def read_data(self, bit_pairs=None):
         process_redone = self.__process_target_image()
-        maxval = (self.config.radius ** 2) * 255
-        thresh = maxval / self.config.bit_thresh_div
-        delta = int(self.config.radius // 2)
-
-        if self.__data.shape != (self.bit_height, self.bit_width):
-            self.__data = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
-        if self.nor_error_mask.shape != (self.bit_height, self.bit_width):
-            self.nor_error_mask = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        self._ensure_aux_masks()
 
         mg_x, mg_y = self._calculate_grid_intersections()
         if mg_x.size == 0:
             return
 
+        if getattr(self.config, 'adaptive_detect', True):
+            th_integ = self._get_tophat_integral()
+            bits, conf, low_mask, _ = adaptive_classify_bits(
+                th_integ, self._target_integral,
+                self.img_height, self.img_width,
+                mg_x, mg_y,
+                max(2, self.config.radius),
+                confidence_thresh=self.config.confidence_thresh,
+            )
+            if bit_pairs is None:
+                self.__data[:] = bits
+                self.bit_confidence[:] = conf
+                self.low_conf_mask[:] = low_mask
+                self._mark_data_changed()
+                if self.config.nor_mask_mode:
+                    self.update_nor_errors()
+                return
+
+            pairs = list(bit_pairs)
+            if not pairs:
+                return
+            arr = numpy.asarray(pairs, dtype=numpy.int32)
+            bxs, bys = arr[:, 0], arr[:, 1]
+            valid = (bxs >= 0) & (bxs < self.bit_width) & (bys >= 0) & (bys < self.bit_height)
+            bxs, bys = bxs[valid], bys[valid]
+            if bxs.size == 0:
+                return
+
+            self.__data[bys, bxs] = bits[bys, bxs]
+            self.bit_confidence[bys, bxs] = conf[bys, bxs]
+            self.low_conf_mask[bys, bxs] = low_mask[bys, bxs]
+            self._mark_data_changed()
+            if self.config.nor_mask_mode:
+                self.update_nor_errors((bxs, bys))
+            return
+
+        maxval = max(1.0, (self.config.radius ** 2) * 255.0)
+        thresh = maxval / max(1, self.config.bit_thresh_div)
+        delta = int(self.config.radius // 2)
+        denom_conf = max(1.0, thresh)
+
         if process_redone or bit_pairs is None:
             values = self._sample_box_sums(mg_x, mg_y, delta)
             self.__data[:] = (values > thresh)
+            conf = numpy.clip(numpy.abs(values - thresh) / denom_conf, 0.0, 1.0).astype(numpy.float32)
+            self.bit_confidence[:] = conf
+            self.low_conf_mask[:] = conf < float(self.config.confidence_thresh)
             self._mark_data_changed()
             if self.config.nor_mask_mode:
                 self.update_nor_errors()
@@ -797,6 +896,9 @@ class Rompar(object):
 
         values = self._sample_box_sums(mg_x[bys, bxs], mg_y[bys, bxs], delta)
         self.__data[bys, bxs] = (values > thresh)
+        conf = numpy.clip(numpy.abs(values - thresh) / denom_conf, 0.0, 1.0).astype(numpy.float32)
+        self.bit_confidence[bys, bxs] = conf
+        self.low_conf_mask[bys, bxs] = conf < float(self.config.confidence_thresh)
         self._mark_data_changed()
 
         if self.config.nor_mask_mode:
@@ -1030,18 +1132,121 @@ class Rompar(object):
         ret = bool(self.__data[bit_y, bit_x])
         return (not ret) if inv else ret
 
-    def set_data(self, bit_xy, val):
+    def set_data(self, bit_xy, val, clear_low_conf=True):
         bit_x, bit_y = bit_xy
         self.__data[bit_y, bit_x] = bool(val)
+        if clear_low_conf and 0 <= bit_y < self.low_conf_mask.shape[0] and 0 <= bit_x < self.low_conf_mask.shape[1]:
+            self.low_conf_mask[bit_y, bit_x] = False
+            self.bit_confidence[bit_y, bit_x] = 1.0
         self._mark_data_changed()
         if self.config.nor_mask_mode:
              self.check_nor_error(bit_xy)
         return bool(val)
 
     def toggle_data(self, bit_xy):
+        bx, by = bit_xy
         old_val = self.get_data(bit_xy)
-        self.history.push(ToggleBitCommand(self, bit_xy, old_val))
-        return self.set_data(bit_xy, not old_val)
+        old_lc = bool(self.low_conf_mask[by, bx]) if (0 <= by < self.low_conf_mask.shape[0] and 0 <= bx < self.low_conf_mask.shape[1]) else False
+        old_cf = float(self.bit_confidence[by, bx]) if (0 <= by < self.bit_confidence.shape[0] and 0 <= bx < self.bit_confidence.shape[1]) else 1.0
+        self.history.push(ToggleBitCommand(self, bit_xy, old_val, old_low_conf=old_lc, old_conf=old_cf))
+        return self.set_data(bit_xy, not old_val, clear_low_conf=True)
+
+    def confirm_bit(self, bit_xy):
+        """Mark a low-confidence bit as reviewed/confirmed without changing its 0/1 state."""
+        bx, by = bit_xy
+        if 0 <= by < self.low_conf_mask.shape[0] and 0 <= bx < self.low_conf_mask.shape[1]:
+            self.low_conf_mask[by, bx] = False
+            self.bit_confidence[by, bx] = 1.0
+            self.grid_dirty = True
+            return True
+        return False
+
+    def get_low_confidence_bits(self):
+        """Return list of BitXY(x, y) sorted in reading order (row-major) where low_conf_mask is True."""
+        if self.low_conf_mask.size == 0 or not numpy.any(self.low_conf_mask):
+            return []
+        ys, xs = numpy.nonzero(self.low_conf_mask)
+        return [BitXY(int(x), int(y)) for y, x in zip(ys.tolist(), xs.tolist())]
+
+    def _capture_grid_snapshot(self):
+        return {
+            "v_lines": [(l.start, l.end) for l in self._grid_lines_v],
+            "h_lines": [(l.start, l.end) for l in self._grid_lines_h],
+            "data": self.__data.copy(),
+            "nor_error_mask": self.nor_error_mask.copy(),
+            "low_conf_mask": self.low_conf_mask.copy(),
+            "bit_confidence": self.bit_confidence.copy(),
+            "radius": self.config.radius,
+            "step_x": self.step_x,
+            "step_y": self.step_y,
+            "group_cols": self.group_cols,
+            "group_rows": self.group_rows,
+        }
+
+    def _apply_grid_snapshot(self, snap):
+        self._grid_lines_v = [GridLine(s, e) for s, e in snap["v_lines"]]
+        self._grid_lines_h = [GridLine(s, e) for s, e in snap["h_lines"]]
+        self.__data = snap["data"].copy()
+        self.nor_error_mask = snap["nor_error_mask"].copy()
+        self.low_conf_mask = snap["low_conf_mask"].copy()
+        self.bit_confidence = snap["bit_confidence"].copy()
+        self.config.radius = snap["radius"]
+        self.step_x = snap["step_x"]
+        self.step_y = snap["step_y"]
+        if "group_cols" in snap:
+            self.group_cols = snap["group_cols"]
+        if "group_rows" in snap:
+            self.group_rows = snap["group_rows"]
+        self.selected_indices_v.clear()
+        self.selected_indices_h.clear()
+        self.selected_line_v = None
+        self.selected_line_h = None
+        self._invalidate_geometry()
+        self._mark_data_changed()
+
+    def auto_detect_grid(self, roi=None, filter_rails=True, push_history=True):
+        """
+        Automatically detect all horizontal and vertical ROM bit lines (full image or ROI),
+        enforcing uniform spacing within each group of ``self.group_cols`` / ``self.group_rows``
+        while jumping across inter-group rails/vias, set optimal bit radius, read all bits
+        adaptively, and push an undoable command.
+        Returns (num_cols, num_rows, num_low_conf).
+        """
+        old_snap = self._capture_grid_snapshot()
+        res = auto_detect_rom_grid(
+            self.img_original,
+            roi=roi,
+            hint_radius=0,
+            filter_rails=filter_rails,
+            group_cols=self.group_cols,
+            group_rows=self.group_rows,
+        )
+        v_lines = res["v_lines"]
+        h_lines = res["h_lines"]
+        if not v_lines or not h_lines:
+            return (0, 0, 0)
+
+        self._grid_lines_v = [GridLine(s, e) for s, e in v_lines]
+        self._grid_lines_h = [GridLine(s, e) for s, e in h_lines]
+        self.config.radius = int(res["recommended_radius"])
+        self.step_x = float(res["pitch_x"])
+        self.step_y = float(res["pitch_y"])
+        self.selected_indices_v.clear()
+        self.selected_indices_h.clear()
+        self.selected_line_v = None
+        self.selected_line_h = None
+
+        self._invalidate_geometry()
+        self.__data = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        self.nor_error_mask = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        self.low_conf_mask = numpy.zeros((self.bit_height, self.bit_width), dtype=bool)
+        self.bit_confidence = numpy.ones((self.bit_height, self.bit_width), dtype=numpy.float32)
+        self.read_data()
+
+        if push_history:
+            self.history.push(SetGridCommand(self, old_snap, self._capture_grid_snapshot()))
+
+        return (self.bit_width, self.bit_height, int(numpy.count_nonzero(self.low_conf_mask)))
 
     def update_radius(self):
         if self.config.radius:
@@ -1206,6 +1411,12 @@ class Rompar(object):
             self.nor_error_mask = numpy.insert(self.nor_error_mask, i, False, axis=1)
         else:
             self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        if self.low_conf_mask.shape[0] == self.__data.shape[0]:
+            self.low_conf_mask = numpy.insert(self.low_conf_mask, i, False, axis=1)
+            self.bit_confidence = numpy.insert(self.bit_confidence, i, 1.0, axis=1)
+        else:
+            self.low_conf_mask = numpy.zeros(self.__data.shape, dtype=bool)
+            self.bit_confidence = numpy.ones(self.__data.shape, dtype=numpy.float32)
         self._mark_data_changed()
         if self.bit_height > 0:
             self.read_data([(i, tmp_y) for tmp_y in range(self.bit_height)])
@@ -1240,6 +1451,12 @@ class Rompar(object):
             self.nor_error_mask = numpy.insert(self.nor_error_mask, i, False, axis=0)
         else:
             self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        if self.low_conf_mask.shape[1] == self.__data.shape[1]:
+            self.low_conf_mask = numpy.insert(self.low_conf_mask, i, False, axis=0)
+            self.bit_confidence = numpy.insert(self.bit_confidence, i, 1.0, axis=0)
+        else:
+            self.low_conf_mask = numpy.zeros(self.__data.shape, dtype=bool)
+            self.bit_confidence = numpy.ones(self.__data.shape, dtype=numpy.float32)
         self._mark_data_changed()
         if self.bit_width > 0:
             self.read_data([(tmp_x, i) for tmp_x in range(self.bit_width)])
@@ -1265,6 +1482,10 @@ class Rompar(object):
         self.__data = numpy.delete(self.__data, bit_x, axis=1)
         if self.nor_error_mask.shape[1] > bit_x:
             self.nor_error_mask = numpy.delete(self.nor_error_mask, bit_x, axis=1)
+        if self.low_conf_mask.shape[1] > bit_x:
+            self.low_conf_mask = numpy.delete(self.low_conf_mask, bit_x, axis=1)
+        if self.bit_confidence.shape[1] > bit_x:
+            self.bit_confidence = numpy.delete(self.bit_confidence, bit_x, axis=1)
         self._invalidate_geometry()
         self._mark_data_changed()
         return (line, col_data)
@@ -1276,6 +1497,12 @@ class Rompar(object):
             self.nor_error_mask = numpy.insert(self.nor_error_mask, idx, False, axis=1)
         else:
             self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        if self.low_conf_mask.shape[0] == self.__data.shape[0]:
+            self.low_conf_mask = numpy.insert(self.low_conf_mask, idx, False, axis=1)
+            self.bit_confidence = numpy.insert(self.bit_confidence, idx, 1.0, axis=1)
+        else:
+            self.low_conf_mask = numpy.zeros(self.__data.shape, dtype=bool)
+            self.bit_confidence = numpy.ones(self.__data.shape, dtype=numpy.float32)
         self._invalidate_geometry()
         self._mark_data_changed()
         if self.config.nor_mask_mode and self.bit_height > 0:
@@ -1301,6 +1528,10 @@ class Rompar(object):
         self.__data = numpy.delete(self.__data, bit_y, axis=0)
         if self.nor_error_mask.shape[0] > bit_y:
             self.nor_error_mask = numpy.delete(self.nor_error_mask, bit_y, axis=0)
+        if self.low_conf_mask.shape[0] > bit_y:
+            self.low_conf_mask = numpy.delete(self.low_conf_mask, bit_y, axis=0)
+        if self.bit_confidence.shape[0] > bit_y:
+            self.bit_confidence = numpy.delete(self.bit_confidence, bit_y, axis=0)
         self._invalidate_geometry()
         self._mark_data_changed()
         return (line, row_data)
@@ -1312,6 +1543,12 @@ class Rompar(object):
             self.nor_error_mask = numpy.insert(self.nor_error_mask, idx, False, axis=0)
         else:
             self.nor_error_mask = numpy.zeros(self.__data.shape, dtype=bool)
+        if self.low_conf_mask.shape[1] == self.__data.shape[1]:
+            self.low_conf_mask = numpy.insert(self.low_conf_mask, idx, False, axis=0)
+            self.bit_confidence = numpy.insert(self.bit_confidence, idx, 1.0, axis=0)
+        else:
+            self.low_conf_mask = numpy.zeros(self.__data.shape, dtype=bool)
+            self.bit_confidence = numpy.ones(self.__data.shape, dtype=numpy.float32)
         self._invalidate_geometry()
         self._mark_data_changed()
         if self.config.nor_mask_mode and self.bit_width > 0:
@@ -1347,12 +1584,20 @@ class Rompar(object):
                  self.__data = self.__data[:, order]
              if self.nor_error_mask.shape[1] == n:
                  self.nor_error_mask = self.nor_error_mask[:, order]
+             if self.low_conf_mask.shape[1] == n:
+                 self.low_conf_mask = self.low_conf_mask[:, order]
+             if self.bit_confidence.shape[1] == n:
+                 self.bit_confidence = self.bit_confidence[:, order]
         else:
              self._grid_lines_h = new_lines
              if self.__data.shape[0] == n:
                  self.__data = self.__data[order, :]
              if self.nor_error_mask.shape[0] == n:
                  self.nor_error_mask = self.nor_error_mask[order, :]
+             if self.low_conf_mask.shape[0] == n:
+                 self.low_conf_mask = self.low_conf_mask[order, :]
+             if self.bit_confidence.shape[0] == n:
+                 self.bit_confidence = self.bit_confidence[order, :]
 
         new_sel = {idx_map[old_i] for old_i in sel_indices if old_i in idx_map}
         if axis == 1:

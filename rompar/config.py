@@ -106,6 +106,11 @@ class Config(object):
         self.nor_offset_factor = 2.2
         self.nor_radius_factor = 1.0
 
+        # Adaptive local-contrast bit detection & low-confidence bit highlighting
+        self.adaptive_detect = True
+        self.show_low_confidence = True
+        self.confidence_thresh = 0.30
+
 
     def update(self, config):
         for k, v in config.items():

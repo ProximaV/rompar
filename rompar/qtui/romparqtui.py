@@ -16,7 +16,7 @@ from .findhexdialog import FindHexDialog
 from .romparoverlay import RomparOverlayItem
 
 # Parse the ui file once.
-from rompar.history import MoveColumnCommand, MoveRowCommand, ToggleBitCommand
+from rompar.history import MoveColumnCommand, MoveRowCommand, ToggleBitCommand, SetGridCommand
 
 import sys, os.path
 from PyQt5 import uic
@@ -85,6 +85,9 @@ class RomparUiQt(QtWidgets.QMainWindow):
         # Box Selection State
         self.selecting_box = False
         self.drag_start_pos_box = None
+        self.last_box_rect = None
+        self._low_conf_cursor = -1
+        self._focused_low_conf_bit = None
         
         # Install Event Filter for Dragging
         self.ui.graphicsView.viewport().installEventFilter(self)
@@ -185,6 +188,92 @@ class RomparUiQt(QtWidgets.QMainWindow):
             sb.setKeyboardTracking(False)
             sb.setValue(val)
             sb.blockSignals(False)
+
+        self._setup_auto_grid_and_confidence_ui()
+
+    def _setup_auto_grid_and_confidence_ui(self):
+        """Add Auto-Grid, Adaptive Detection, and Low-Confidence UI controls & shortcuts."""
+        # Top CV bar: Confidence threshold spinbox + Auto Grid button (inserted before trailing spacer)
+        insert_idx = max(0, self.ui.horizontalLayout.count() - 1)
+
+        self.labelConfThresh = QtWidgets.QLabel("Conf:", self.ui.widgetCV)
+        self.sbConfThresh = QtWidgets.QDoubleSpinBox(self.ui.widgetCV)
+        self.sbConfThresh.setRange(0.00, 0.95)
+        self.sbConfThresh.setSingleStep(0.05)
+        self.sbConfThresh.setDecimals(2)
+        self.sbConfThresh.setKeyboardTracking(False)
+        self.sbConfThresh.setToolTip("Low-confidence warning threshold (0.00-0.95); bits below this draw in Orange")
+        self.sbConfThresh.setValue(float(self.config.confidence_thresh))
+        self.sbConfThresh.valueChanged[float].connect(self.on_sbConfThresh_valueChanged)
+
+        self.labelGroupCols = QtWidgets.QLabel("Cols/Grp:", self.ui.widgetCV)
+        self.sbGroupCols = QtWidgets.QSpinBox(self.ui.widgetCV)
+        self.sbGroupCols.setRange(1, 512)
+        self.sbGroupCols.setKeyboardTracking(False)
+        self.sbGroupCols.setToolTip("Columns per group (uniform bit spacing within each column group)")
+        self.sbGroupCols.setValue(max(1, int(self.romp.group_cols)))
+        self.sbGroupCols.valueChanged[int].connect(self.on_sbGroupCols_valueChanged)
+
+        self.labelGroupRows = QtWidgets.QLabel("Rows/Grp:", self.ui.widgetCV)
+        self.sbGroupRows = QtWidgets.QSpinBox(self.ui.widgetCV)
+        self.sbGroupRows.setRange(1, 512)
+        self.sbGroupRows.setKeyboardTracking(False)
+        self.sbGroupRows.setToolTip("Rows per group (uniform bit spacing within each row group)")
+        self.sbGroupRows.setValue(max(1, int(self.romp.group_rows)))
+        self.sbGroupRows.valueChanged[int].connect(self.on_sbGroupRows_valueChanged)
+
+        self.btnAutoGrid = QtWidgets.QPushButton("Auto Grid", self.ui.widgetCV)
+        self.btnAutoGrid.setToolTip("Automatically detect ROM bit rows & columns using Cols/Grp and Rows/Grp (Ctrl+G)")
+        self.btnAutoGrid.clicked.connect(self.on_actionAutoDetectGrid_triggered)
+
+        for offset, w in enumerate((
+            self.labelConfThresh,
+            self.sbConfThresh,
+            self.labelGroupCols,
+            self.sbGroupCols,
+            self.labelGroupRows,
+            self.sbGroupRows,
+            self.btnAutoGrid,
+        )):
+            self.ui.horizontalLayout.insertWidget(insert_idx + offset, w)
+
+        # Edit menu: Auto-Detect Grid actions
+        self.ui.menu_Edit.addSeparator()
+        self.actionAutoDetectGrid = QtWidgets.QAction("Auto-Detect &Grid (Full Image)", self)
+        self.actionAutoDetectGrid.setShortcut(QtGui.QKeySequence("Ctrl+G"))
+        self.actionAutoDetectGrid.triggered.connect(self.on_actionAutoDetectGrid_triggered)
+        self.ui.menu_Edit.addAction(self.actionAutoDetectGrid)
+
+        self.actionAutoDetectGridROI = QtWidgets.QAction("Auto-Detect Grid (&Box / Current View)", self)
+        self.actionAutoDetectGridROI.setShortcut(QtGui.QKeySequence("Ctrl+Shift+G"))
+        self.actionAutoDetectGridROI.triggered.connect(self.on_actionAutoDetectGridROI_triggered)
+        self.ui.menu_Edit.addAction(self.actionAutoDetectGridROI)
+
+        # Data menu: Adaptive Detection + Low-Confidence Navigation & Confirmation
+        self.ui.menuData.addSeparator()
+        self.actionAdaptiveDetect = QtWidgets.QAction("&Adaptive Bit Detection (Local Contrast)", self)
+        self.actionAdaptiveDetect.setCheckable(True)
+        self.actionAdaptiveDetect.setChecked(bool(self.config.adaptive_detect))
+        self.actionAdaptiveDetect.setShortcut(QtGui.QKeySequence("Alt+A"))
+        self.actionAdaptiveDetect.triggered[bool].connect(self.on_actionAdaptiveDetect_triggered)
+        self.ui.menuData.addAction(self.actionAdaptiveDetect)
+
+        self.actionShowLowConfidence = QtWidgets.QAction("Highlight &Low-Confidence Bits (Orange)", self)
+        self.actionShowLowConfidence.setCheckable(True)
+        self.actionShowLowConfidence.setChecked(bool(self.config.show_low_confidence))
+        self.actionShowLowConfidence.setShortcut(QtGui.QKeySequence("U"))
+        self.actionShowLowConfidence.triggered[bool].connect(self.on_actionShowLowConfidence_triggered)
+        self.ui.menuData.addAction(self.actionShowLowConfidence)
+
+        self.actionNextLowConfidence = QtWidgets.QAction("&Next Low-Confidence Bit", self)
+        self.actionNextLowConfidence.setShortcut(QtGui.QKeySequence("F3"))
+        self.actionNextLowConfidence.triggered.connect(self.on_actionNextLowConfidence_triggered)
+        self.ui.menuData.addAction(self.actionNextLowConfidence)
+
+        self.actionConfirmLowConfidence = QtWidgets.QAction("&Confirm Low-Confidence Bit", self)
+        self.actionConfirmLowConfidence.setShortcut(QtGui.QKeySequence("C"))
+        self.actionConfirmLowConfidence.triggered.connect(self.on_actionConfirmLowConfidence_triggered)
+        self.ui.menuData.addAction(self.actionConfirmLowConfidence)
 
 
     def _update_base_pixmap(self):
@@ -377,11 +466,26 @@ class RomparUiQt(QtWidgets.QMainWindow):
         if self.save_data_as_text(filepath):
             self.showTempStatus('Exported data to', str(filepath))
 
+    def _sync_radius_spinbox(self):
+        self.ui.sbRadius.blockSignals(True)
+        self.ui.sbRadius.setValue(int(self.config.radius))
+        self.ui.sbRadius.blockSignals(False)
+        if hasattr(self, 'sbGroupCols'):
+            self.sbGroupCols.blockSignals(True)
+            self.sbGroupCols.setValue(max(1, int(self.romp.group_cols)))
+            self.sbGroupCols.blockSignals(False)
+        if hasattr(self, 'sbGroupRows'):
+            self.sbGroupRows.blockSignals(True)
+            self.sbGroupRows.setValue(max(1, int(self.romp.group_rows)))
+            self.sbGroupRows.blockSignals(False)
+
     @QtCore.pyqtSlot()
     def on_actionUndo_triggered(self):
         cmd = self.romp.history.undo()
         if cmd:
             self.romp.grid_dirty = True
+            if isinstance(cmd, SetGridCommand):
+                self._sync_radius_spinbox()
             if isinstance(cmd, ToggleBitCommand):
                 self.display_image(dirty_rect=self.romp.get_bit_dirty_rect(cmd.bit_xy))
             else:
@@ -395,6 +499,8 @@ class RomparUiQt(QtWidgets.QMainWindow):
         cmd = self.romp.history.redo()
         if cmd:
             self.romp.grid_dirty = True
+            if isinstance(cmd, SetGridCommand):
+                self._sync_radius_spinbox()
             if isinstance(cmd, ToggleBitCommand):
                 self.display_image(dirty_rect=self.romp.get_bit_dirty_rect(cmd.bit_xy))
             else:
@@ -402,6 +508,120 @@ class RomparUiQt(QtWidgets.QMainWindow):
             self.showTempStatus('Redid last action')
         else:
              self.showTempStatus('Nothing to Redo')
+
+    @QtCore.pyqtSlot()
+    def on_actionAutoDetectGrid_triggered(self):
+        self._run_auto_detect_grid(roi=None)
+
+    @QtCore.pyqtSlot()
+    def on_actionAutoDetectGridROI_triggered(self):
+        roi = self.last_box_rect
+        if roi is None or roi[2] < 32 or roi[3] < 32:
+            vx, vy, vw, vh = self.get_view_rect()
+            roi = (int(vx), int(vy), int(vw), int(vh))
+        self._run_auto_detect_grid(roi=roi)
+
+    def _run_auto_detect_grid(self, roi=None):
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            ncols, nrows, nlow = self.romp.auto_detect_grid(roi=roi, filter_rails=True, push_history=True)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        if ncols > 0 and nrows > 0:
+            self._sync_radius_spinbox()
+            self._low_conf_cursor = -1
+            self._focused_low_conf_bit = None
+            self.display_image()
+            scope = "ROI" if roi is not None else "full image"
+            gc = max(1, int(self.romp.group_cols))
+            gr = max(1, int(self.romp.group_rows))
+            c_desc = f"{ncols // gc}x{gc}" + (f"+{ncols % gc}" if ncols % gc else "")
+            r_desc = f"{nrows // gr}x{gr}" + (f"+{nrows % gr}" if nrows % gr else "")
+            self.showTempStatus(
+                f"Auto-detected {ncols}x{nrows} grid ({c_desc} cols, {r_desc} rows; "
+                f"{ncols * nrows} bits, {nlow} low-confidence in Orange) [{scope}]"
+            )
+        else:
+            self.showTempStatus("Auto-Detect Grid could not find a periodic bit array in target region")
+
+    @QtCore.pyqtSlot(int)
+    def on_sbGroupCols_valueChanged(self, val):
+        self.romp.group_cols = max(1, int(val))
+        self.romp.grid_dirty = True
+        self.romp.data_dirty = True
+        self.display_image()
+        self.showTempStatus(f"Columns per group: {self.romp.group_cols}")
+
+    @QtCore.pyqtSlot(int)
+    def on_sbGroupRows_valueChanged(self, val):
+        self.romp.group_rows = max(1, int(val))
+        self.romp.grid_dirty = True
+        self.romp.data_dirty = True
+        self.display_image()
+        self.showTempStatus(f"Rows per group: {self.romp.group_rows}")
+
+    @QtCore.pyqtSlot(float)
+    def on_sbConfThresh_valueChanged(self, val):
+        self.config.confidence_thresh = float(val)
+        self.romp.update_confidence_threshold()
+        nlow = len(self.romp.get_low_confidence_bits())
+        self.display_image()
+        self.showTempStatus(f"Confidence threshold {self.config.confidence_thresh:.2f} ({nlow} low-confidence bits)")
+
+    @QtCore.pyqtSlot(bool)
+    def on_actionAdaptiveDetect_triggered(self, checked):
+        self.config.adaptive_detect = bool(checked)
+        self.romp.read_data()
+        nlow = len(self.romp.get_low_confidence_bits())
+        self.display_image()
+        mode_str = "Adaptive Local-Contrast" if checked else "Classic Global Threshold"
+        self.showTempStatus(f"Bit detection: {mode_str} ({nlow} low-confidence bits)")
+
+    @QtCore.pyqtSlot(bool)
+    def on_actionShowLowConfidence_triggered(self, checked):
+        self.config.show_low_confidence = bool(checked)
+        self.romp.grid_dirty = True
+        self.display_image()
+        self.showTempStatus("Low-confidence Orange circles", "on" if checked else "off")
+
+    @QtCore.pyqtSlot()
+    def on_actionNextLowConfidence_triggered(self):
+        low_bits = self.romp.get_low_confidence_bits()
+        if not low_bits:
+            self.showTempStatus("No low-confidence bits remaining!")
+            return
+        self._low_conf_cursor = (self._low_conf_cursor + 1) % len(low_bits)
+        bit_xy = low_bits[self._low_conf_cursor]
+        self._focused_low_conf_bit = bit_xy
+        self.romp.Edit_x, self.romp.Edit_y = bit_xy.x, bit_xy.y
+        img_xy = self.romp.bitxy_to_imgxy(bit_xy)
+        self.ui.graphicsView.centerOn(float(img_xy.x), float(img_xy.y))
+        val = int(self.romp.get_data(bit_xy, inv=self.config.inverted))
+        conf_pct = 100.0 * float(self.romp.bit_confidence[bit_xy.y, bit_xy.x])
+        self.display_image()
+        self.showTempStatus(
+            f"Low-conf bit [{self._low_conf_cursor + 1}/{len(low_bits)}] at ({bit_xy.x}, {bit_xy.y}): "
+            f"val={val}, conf={conf_pct:.0f}% (Left-click to toggle, C to confirm)"
+        )
+
+    @QtCore.pyqtSlot()
+    def on_actionConfirmLowConfidence_triggered(self):
+        target = self._focused_low_conf_bit
+        if target is None and self.romp.Edit_x >= 0 and self.romp.Edit_y >= 0:
+            target = (self.romp.Edit_x, self.romp.Edit_y)
+        if target is None:
+            low_bits = self.romp.get_low_confidence_bits()
+            if low_bits:
+                target = low_bits[0]
+        if target is not None and self.romp.confirm_bit(target):
+            dirty_rect = self.romp.get_bit_dirty_rect(target)
+            self._focused_low_conf_bit = None
+            rem = len(self.romp.get_low_confidence_bits())
+            self.display_image(dirty_rect=dirty_rect)
+            self.showTempStatus(f"Confirmed bit ({target[0]}, {target[1]}) — {rem} low-confidence bit(s) remaining")
+        else:
+            self.showTempStatus("No focused low-confidence bit to confirm (press F3 to jump to next)")
 
     @QtCore.pyqtSlot()
     def on_actionRedrawGrid_triggered(self):
@@ -919,6 +1139,8 @@ class RomparUiQt(QtWidgets.QMainWindow):
                         w = abs(current_scene_pos.x() - start_pos.x())
                         h = abs(current_scene_pos.y() - start_pos.y())
                         rect = (int(x), int(y), int(w), int(h))
+                        if rect[2] >= 32 and rect[3] >= 32:
+                            self.last_box_rect = rect
                         
                         is_ctrl = event.modifiers() & QtCore.Qt.ControlModifier
                         if self.romp.select_in_rect(rect, add=is_ctrl):
@@ -973,6 +1195,10 @@ def run(app):
     parser.add_argument('--dx', type=int, help='Shift data relative to image x pixels')
     parser.add_argument('--dy', type=int, help='Shift data relative to image y pixels')
     parser.add_argument('--annotate', help='Annotation .json')
+    parser.add_argument('--auto-grid', action='store_true',
+                        help='Automatically detect ROM grid rows and columns on startup')
+    parser.add_argument('--conf-thresh', type=float,
+                        help='Low-confidence warning threshold in [0.0, 0.95] (default: 0.30)')
     parser.add_argument('image', nargs='?', help='Input image')
     parser.add_argument('cols_per_group', nargs='?', type=int, help='')
     parser.add_argument('rows_per_group', nargs='?', type=int, help='')
@@ -993,6 +1219,8 @@ def run(app):
         config.dilate = int(args.dilate, 0)
     if args.erode:
         config.erode = int(args.erode, 0)
+    if args.conf_thresh is not None:
+        config.confidence_thresh = float(args.conf_thresh)
     annotate = None
 
 
@@ -1004,6 +1232,8 @@ def run(app):
                         group_cols=args.cols_per_group,
                         group_rows=args.rows_per_group,
                         txt=args.txt, annotate=annotate)
+    if args.auto_grid and not args.load:
+        window.on_actionAutoDetectGrid_triggered()
     if args.dx or args.dy:
         window.shift_xy(args.dx, args.dy)
     window.show()

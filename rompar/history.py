@@ -107,20 +107,45 @@ class MoveRowCommand(Command):
         return desc
 
 class ToggleBitCommand(Command):
-    def __init__(self, rompar, bit_xy, old_val):
+    def __init__(self, rompar, bit_xy, old_val, old_low_conf=False, old_conf=1.0):
         self.rompar = rompar
         self.bit_xy = bit_xy
         self.old_val = old_val
         self.new_val = not old_val
+        self.old_low_conf = bool(old_low_conf)
+        self.old_conf = float(old_conf)
 
     def execute(self):
-        self.rompar.set_data(self.bit_xy, self.new_val)
+        self.rompar.set_data(self.bit_xy, self.new_val, clear_low_conf=True)
 
     def undo(self):
-        self.rompar.set_data(self.bit_xy, self.old_val)
+        self.rompar.set_data(self.bit_xy, self.old_val, clear_low_conf=False)
+        bx, by = self.bit_xy
+        if 0 <= by < self.rompar.low_conf_mask.shape[0] and 0 <= bx < self.rompar.low_conf_mask.shape[1]:
+            self.rompar.low_conf_mask[by, bx] = self.old_low_conf
+            self.rompar.bit_confidence[by, bx] = self.old_conf
         
     def description(self):
         return f"Toggle Bit {self.bit_xy}"
+
+
+class SetGridCommand(Command):
+    """Atomic undoable replacement of the entire grid (e.g. Auto-Detect Grid)."""
+    def __init__(self, rompar, old_state, new_state):
+        self.rompar = rompar
+        self.old_state = old_state
+        self.new_state = new_state
+
+    def execute(self):
+        self.rompar._apply_grid_snapshot(self.new_state)
+        return True
+
+    def undo(self):
+        self.rompar._apply_grid_snapshot(self.old_state)
+        return True
+
+    def description(self):
+        return "Auto-Detect Grid"
 
 class AddColumnCommand(Command):
     def __init__(self, rompar, img_x):
