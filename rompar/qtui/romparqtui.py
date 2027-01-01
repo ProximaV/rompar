@@ -563,7 +563,7 @@ class RomparUiQt(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot(float)
     def on_sbConfThresh_valueChanged(self, val):
-        self.config.confidence_thresh = float(val)
+        self.config.confidence_thresh = round(float(val), 4)
         self.romp.update_confidence_threshold()
         nlow = len(self.romp.get_low_confidence_bits())
         self.display_image()
@@ -1232,6 +1232,8 @@ def run(app):
                         group_cols=args.cols_per_group,
                         group_rows=args.rows_per_group,
                         txt=args.txt, annotate=annotate)
+    if args.conf_thresh is not None and args.load:
+        window.sbConfThresh.setValue(round(float(args.conf_thresh), 4))
     if args.auto_grid and not args.load:
         window.on_actionAutoDetectGrid_triggered()
     if args.dx or args.dy:

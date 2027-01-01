@@ -346,6 +346,168 @@ def _solve_similarity_gauss_newton(coords, corrs, active_edges, tx, ty, th, log_
     return tx, ty, th, log_s
 
 
+def _solve_photometric_leveling(coords, thumbs, ds_photo, active_edges, W, H):
+    """
+    Estimate smooth intra-tile flat-field/vignetting correction plus per-tile multiplicative
+    gain and additive offset across all aligned seam overlaps so tone and contrast jumps
+    between scanned tiles disappear seamlessly.
+    """
+    N = len(coords)
+    node_idx = {rc: i for i, rc in enumerate(coords)}
+    th_s, tw_s = thumbs[coords[0]].shape[:2]
+
+    # 1. Intra-tile flat-field / scanner vignetting estimation across tile stack
+    inv_flat_small = None
+    inv_flat_full = None
+    if N >= 6:
+        norm_stack = []
+        for rc in coords:
+            t = thumbs[rc]
+            med = float(np.median(t))
+            if med >= 12.0:
+                norm_stack.append(t / med)
+        if len(norm_stack) >= 6:
+            med_field = np.median(np.stack(norm_stack, axis=0), axis=0).astype(np.float32)
+            sig = max(3.0, min(tw_s, th_s) * 0.10)
+            smooth_field = cv.GaussianBlur(med_field, (0, 0), sigmaX=sig, sigmaY=sig)
+            mean_f = float(np.mean(smooth_field))
+            if mean_f > 1e-3:
+                smooth_field = np.clip(smooth_field / mean_f, 0.72, 1.38)
+                inv_flat_small = (1.0 / smooth_field).astype(np.float32)
+                inv_flat_full = cv.resize(inv_flat_small, (W, H), interpolation=cv.INTER_LINEAR)
+
+    corr_thumbs = {
+        rc: (thumbs[rc] * inv_flat_small if inv_flat_small is not None else thumbs[rc])
+        for rc in coords
+    }
+
+    # 2. Extract matched overlap statistics (dark floor p15, mean, bright ceiling p90)
+    seam_stats = []
+    for u, v, _kind, mx, my, msc in active_edges:
+        dx_s = int(round(mx / ds_photo))
+        dy_s = int(round(my / ds_photo))
+        ax0 = max(1, dx_s + 1)
+        ax1 = min(tw_s - 1, tw_s + dx_s - 1)
+        ay0 = max(1, dy_s + 1)
+        ay1 = min(th_s - 1, th_s + dy_s - 1)
+        bx0 = ax0 - dx_s
+        bx1 = ax1 - dx_s
+        by0 = ay0 - dy_s
+        by1 = ay1 - dy_s
+        if (
+            ax1 - ax0 < 2
+            or ay1 - ay0 < 2
+            or bx0 < 0
+            or by0 < 0
+            or bx1 > tw_s
+            or by1 > th_s
+        ):
+            continue
+        ov_u = corr_thumbs[u][ay0:ay1, ax0:ax1]
+        ov_v = corr_thumbs[v][by0:by1, bx0:bx1]
+        if ov_u.size < 8 or ov_u.shape != ov_v.shape:
+            continue
+        p15_u, p90_u = np.percentile(ov_u, [15, 90])
+        p15_v, p90_v = np.percentile(ov_v, [15, 90])
+        mu_u = float(np.mean(ov_u))
+        mu_v = float(np.mean(ov_v))
+        seam_stats.append((node_idx[u], node_idx[v], float(max(0.2, msc)), mu_u, mu_v, float(p90_u - p15_u), float(p90_v - p15_v)))
+
+    if not seam_stats or N <= 1:
+        return inv_flat_full, np.ones(N, dtype=np.float64), np.zeros(N, dtype=np.float64)
+
+    # 3. Global log-gain least-squares (equalizes local contrast span across seams)
+    g_rows = []
+    g_rhs = []
+    for iu, iv, w, _mu_u, _mu_v, sp_u, sp_v in seam_stats:
+        if sp_u >= 8.0 and sp_v >= 8.0:
+            ratio = float(np.clip(sp_v / sp_u, 0.45, 2.20))
+            row = np.zeros(N, dtype=np.float64)
+            row[iu] = w
+            row[iv] = -w
+            g_rows.append(row)
+            g_rhs.append(w * math.log(ratio))
+
+    if g_rows:
+        for i in range(N):
+            reg = np.zeros(N, dtype=np.float64)
+            reg[i] = 0.08
+            g_rows.append(reg)
+            g_rhs.append(0.0)
+        mean_c = np.full(N, 10.0 / N, dtype=np.float64)
+        g_rows.append(mean_c)
+        g_rhs.append(0.0)
+        log_g, _, _, _ = np.linalg.lstsq(np.vstack(g_rows), np.asarray(g_rhs, dtype=np.float64), rcond=None)
+        log_g -= float(np.mean(log_g))
+        gains = np.clip(np.exp(log_g), 0.55, 1.85)
+    else:
+        gains = np.ones(N, dtype=np.float64)
+
+    # 4. Global additive offset least-squares (equalizes background/mean grey tone across seams)
+    o_rows = []
+    o_rhs = []
+    for iu, iv, w, mu_u, mu_v, _sp_u, _sp_v in seam_stats:
+        row = np.zeros(N, dtype=np.float64)
+        row[iu] = w
+        row[iv] = -w
+        o_rows.append(row)
+        o_rhs.append(w * (gains[iv] * mu_v - gains[iu] * mu_u))
+
+    for i in range(N):
+        reg = np.zeros(N, dtype=np.float64)
+        reg[i] = 0.05
+        o_rows.append(reg)
+        o_rhs.append(0.0)
+    o_rows.append(np.full(N, 10.0 / N, dtype=np.float64))
+    o_rhs.append(0.0)
+    offsets, _, _, _ = np.linalg.lstsq(np.vstack(o_rows), np.asarray(o_rhs, dtype=np.float64), rcond=None)
+    offsets -= float(np.mean(offsets))
+    offsets = np.clip(offsets, -65.0, 65.0)
+
+    return inv_flat_full, gains, offsets
+
+
+def _normalize_mosaic_local_contrast(img_bgr, block_px=192):
+    """
+    Smoothly level macro grey-tone and contrast variations across an entire stitched mosaic
+    using interpolated local dark-floor (12th pct) and bright-ceiling (96th pct) envelopes.
+    Preserves crisp edges and color tint without amplifying noise in empty dark margins.
+    """
+    H, W = img_bgr.shape[:2]
+    gray = cv.cvtColor(img_bgr, cv.COLOR_BGR2GRAY)
+    ds = max(4, min(32, block_px // 16))
+    sh, sw = max(4, H // ds), max(4, W // ds)
+    small = cv.resize(gray, (sw, sh), interpolation=cv.INTER_AREA).astype(np.float32)
+
+    k = max(5, int(round(block_px / ds)) | 1)
+    kern = cv.getStructuringElement(cv.MORPH_ELLIPSE, (k, k))
+    sig = max(2.0, 0.45 * k)
+
+    floor_s = cv.GaussianBlur(cv.morphologyEx(small, cv.MORPH_OPEN, kern), (0, 0), sig)
+    ceil_s = cv.GaussianBlur(cv.morphologyEx(small, cv.MORPH_CLOSE, kern), (0, 0), sig)
+    span_s = np.maximum(0.0, ceil_s - floor_s)
+    active = span_s[span_s > 6.0]
+    target_span = float(np.percentile(active, 80)) if active.size > 0 else 160.0
+    target_floor = float(np.percentile(floor_s, 20))
+    min_safe_span = max(18.0, 0.22 * target_span)
+
+    gain_s = np.clip(target_span / np.maximum(min_safe_span, span_s), 0.55, 3.20).astype(np.float32)
+    gain_s = cv.GaussianBlur(gain_s, (0, 0), max(1.5, 0.30 * k))
+
+    for ch in range(img_bgr.shape[2]):
+        c_full = img_bgr[:, :, ch]
+        for y0 in range(0, H, 2048):
+            y1 = min(H, y0 + 2048)
+            bh = y1 - y0
+            # Upsample smooth floor & gain only for current horizontal strip (low RAM)
+            M_up = np.array([[1.0 / ds, 0.0, 0.0], [0.0, 1.0 / ds, float(y0) / ds]], dtype=np.float64)
+            fl_strip = cv.warpAffine(floor_s, M_up, (W, bh), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, borderMode=cv.BORDER_REPLICATE)
+            gn_strip = cv.warpAffine(gain_s, M_up, (W, bh), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, borderMode=cv.BORDER_REPLICATE)
+            leveled = (c_full[y0:y1].astype(np.float32) - fl_strip) * gn_strip + target_floor
+            c_full[y0:y1] = np.clip(leveled, 0.0, 255.0).astype(np.uint8)
+    return img_bgr
+
+
 def stitch_directory(
     input_dir,
     output_path,
@@ -353,6 +515,8 @@ def stitch_directory(
     max_overlap_frac=0.35,
     max_drift_frac=0.28,
     auto_level=True,
+    equalize_tones=True,
+    normalize_contrast=False,
     jpeg_quality=95,
     threads=8,
     save_metadata_path=None,
@@ -374,6 +538,9 @@ def stitch_directory(
     print(f"Discovered {len(coords)} tiles ({len(rows)} rows x {len(cols)} cols), tile size {W}x{H}")
 
     # 1. Load grayscale + high-pass filter in parallel for illumination-invariant correlation
+    ds_photo = max(4, min(W, H) // 96)
+    tw_s, th_s = max(8, W // ds_photo), max(8, H // ds_photo)
+
     def _load_hp(rc):
         im = cv.imread(str(tiles[rc]), cv.IMREAD_GRAYSCALE)
         if im is None:
@@ -383,13 +550,15 @@ def stitch_directory(
         im_f = im.astype(np.float32)
         bg_med = float(np.percentile(im_f, 20))
         hp = im_f - cv.GaussianBlur(im_f, (0, 0), 21.0)
-        return rc, hp, bg_med
+        thumb = cv.resize(im_f, (tw_s, th_s), interpolation=cv.INTER_AREA)
+        return rc, hp, bg_med, thumb
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as ex:
         loaded = list(ex.map(_load_hp, coords))
 
-    hp_imgs = {rc: hp for rc, hp, _ in loaded}
-    dark_bg_val = int(round(float(np.median([bg for _, _, bg in loaded]))))
+    hp_imgs = {rc: hp for rc, hp, _, _ in loaded}
+    photo_thumbs = {rc: thm for rc, _, _, thm in loaded}
+    dark_bg_val = int(round(float(np.median([bg for _, _, bg, _ in loaded]))))
 
     # 2. Compute cropped-strip full-overlap ZNCC surfaces for all adjacent pairs
     max_ov_x = max(64, min(W - 16, int(round(W * max_overlap_frac))))
@@ -669,6 +838,20 @@ def stitch_directory(
     # Free correlation grayscale buffers before full-color mosaic assembly
     hp_imgs.clear()
 
+    inv_flat_full = None
+    tile_gains = np.ones(N, dtype=np.float64)
+    tile_offsets = np.zeros(N, dtype=np.float64)
+    if equalize_tones:
+        inv_flat_full, tile_gains, tile_offsets = _solve_photometric_leveling(
+            coords, photo_thumbs, ds_photo, active_edges, W, H
+        )
+        print(
+            f"Photometric seam leveling: gain range {float(np.min(tile_gains)):.3f}..{float(np.max(tile_gains)):.3f}, "
+            f"offset range {float(np.min(tile_offsets)):+.1f}..{float(np.max(tile_offsets)):+.1f}"
+            + (" (+ flat-field vignetting correction)" if inv_flat_full is not None else "")
+        )
+    photo_thumbs.clear()
+
     # 6. Compute bounding canvas and per-tile 2x3 affine matrices + bounding boxes
     corners_local = np.array([[-cw, -ch], [W - cw, -ch], [W - cw, H - ch], [-cw, H - ch]], dtype=np.float64)
 
@@ -731,6 +914,18 @@ def stitch_directory(
                 continue
 
             bgr = cv.imread(str(tiles[rc]), cv.IMREAD_COLOR)
+            if equalize_tones:
+                i_tile = node_idx[rc]
+                g_val = float(tile_gains[i_tile])
+                o_val = float(tile_offsets[i_tile])
+                if inv_flat_full is not None:
+                    bgr_f = bgr.astype(np.float32) * (inv_flat_full[:, :, None] * g_val) + o_val
+                elif abs(g_val - 1.0) > 1e-3 or abs(o_val) > 0.1:
+                    bgr_f = bgr.astype(np.float32) * g_val + o_val
+                else:
+                    bgr_f = None
+                if bgr_f is not None:
+                    bgr = np.clip(bgr_f, 0.0, 255.0).astype(np.uint8)
             M = np.array([[ct, -st, m02 - bx0], [st, ct, m12 - uy0]], dtype=np.float64)
 
             warped_bgr = cv.warpAffine(
@@ -764,6 +959,10 @@ def stitch_directory(
             blended = np.clip(acc_rgb * inv_w[:, :, None], 0.0, 255.0).astype(np.uint8)
             strip_view = out_img[sy0:sy1]
             strip_view[covered] = blended[covered]
+
+    if normalize_contrast:
+        print("Applying local dynamic-range contrast normalization across mosaic...")
+        _normalize_mosaic_local_contrast(out_img)
 
     out_path = pathlib.Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -800,6 +999,10 @@ def stitch_directory(
         "median_seam_residual_px": round(med_err, 4),
         "p95_seam_residual_px": round(p95_err, 4),
         "max_seam_residual_px": round(max_err, 4),
+        "equalize_tones": bool(equalize_tones),
+        "normalize_contrast": bool(normalize_contrast),
+        "photometric_gain_range": [round(float(np.min(tile_gains)), 4), round(float(np.max(tile_gains)), 4)],
+        "photometric_offset_range": [round(float(np.min(tile_offsets)), 2), round(float(np.max(tile_offsets)), 2)],
         "elapsed_seconds": round(elapsed, 2),
     }
 
@@ -848,6 +1051,16 @@ def main(argv=None):
         help="Disable automatic global rotation leveling of horizontal ROM wordlines",
     )
     parser.add_argument(
+        "--no-equalize",
+        action="store_true",
+        help="Disable photometric flat-field vignetting and seam gain/offset leveling",
+    )
+    parser.add_argument(
+        "--normalize-contrast",
+        action="store_true",
+        help="Apply smooth local dynamic-range contrast normalization across the stitched mosaic",
+    )
+    parser.add_argument(
         "-j", "--threads",
         type=int,
         default=max(4, os.cpu_count() or 4),
@@ -869,6 +1082,8 @@ def main(argv=None):
         max_overlap_frac=args.max_overlap,
         max_drift_frac=args.max_drift,
         auto_level=not args.no_auto_level,
+        equalize_tones=not args.no_equalize,
+        normalize_contrast=args.normalize_contrast,
         jpeg_quality=args.quality,
         threads=args.threads,
         save_metadata_path=args.meta,

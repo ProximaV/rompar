@@ -246,19 +246,17 @@ class Rompar(object):
             self.step_y = (self._grid_lines_h[self.group_rows - 1].start -
                            self._grid_lines_h[0].start) / \
                           (self.group_rows - 1)
-        if hasattr(self.config, 'radius') and self.config.radius > 6:
-             pass # kept from user
-        elif self.config.default_radius:
+        cfg_dict = grid_json.get('config') or {}
+        if self.config.default_radius:
             self.config.radius = self.config.default_radius
-        else:
-            if self.step_x:
-                self.config.radius = int(self.step_x / 3)
-            elif self.step_y:
-                self.config.radius = int(self.step_y / 3)
-        
-        # Respect loaded radius if present
-        if grid_json.get('radius'):
-             self.config.radius = grid_json.get('radius')
+        elif cfg_dict.get('radius'):
+            self.config.radius = int(cfg_dict['radius'])
+        elif grid_json.get('radius'):
+            self.config.radius = int(grid_json['radius'])
+        elif self.step_x:
+            self.config.radius = int(self.step_x / 3)
+        elif self.step_y:
+            self.config.radius = int(self.step_y / 3)
 
     @property
     def img_target(self):
@@ -806,15 +804,20 @@ class Rompar(object):
         if mg_x.size == 0:
             return
         th_integ = self._get_tophat_integral()
-        _, conf, low_mask, _ = adaptive_classify_bits(
+        pred_bits, conf, _, _ = adaptive_classify_bits(
             th_integ, self._target_integral,
             self.img_height, self.img_width,
             mg_x, mg_y,
             max(2, self.config.radius),
             confidence_thresh=self.config.confidence_thresh,
         )
+        # Flag any saved bit that contradicts the image's detected bit state as 0% confident
+        disagree = (self.__data != pred_bits)
+        if numpy.any(disagree):
+            conf = conf.copy()
+            conf[disagree] = 0.0
         self.bit_confidence[:] = conf
-        self.low_conf_mask[:] = low_mask
+        self.low_conf_mask[:] = conf < float(self.config.confidence_thresh)
         self.grid_dirty = True
 
     def update_confidence_threshold(self):

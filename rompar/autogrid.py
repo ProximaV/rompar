@@ -8,9 +8,13 @@ import numpy as np
 
 
 def _to_gray(img):
-    """Convert BGR or grayscale image to 2D uint8 luminance array."""
+    """
+    Convert BGR or grayscale image to 2D uint8 value/luminance array.
+    Uses max(B, G, R) so channel-tinted or warm/red-lit microscope scans (e.g. faint red rings
+    in dark zones) retain 100% signal strength while neutral greyscale images are unchanged.
+    """
     if img.ndim == 3:
-        return cv.cvtColor(img, cv.COLOR_BGR2GRAY)
+        return cv.max(cv.max(img[:, :, 0], img[:, :, 1]), img[:, :, 2])
     return img
 
 
@@ -144,11 +148,25 @@ def compute_tophat_and_integral(img_gray, radius):
     Compute multi-scale morphological White Top-Hat background-subtracted image and its
     64-bit integral image. Completely removes macro lighting gradients, lens vignetting,
     and die staining without neighbor-bit bleed.
+
+    For pre-flattened / high-contrast black-and-white images (where >=82% of pixels are
+    near-black or near-white and the background floor is already near 0), uses the raw
+    luminance directly to avoid morphological halo subtraction next to wide white rails.
     """
     img_gray = _to_gray(img_gray)
     H, W = img_gray.shape[:2]
+
+    step = 4 if (H * W > 4_000_000) else 2
+    sample = img_gray[::step, ::step]
+    if sample.size > 0:
+        bw_frac = float(np.mean((sample <= 40) | (sample >= 215)))
+        p20 = float(np.percentile(sample, 20))
+        if bw_frac >= 0.82 and p20 <= 25.0:
+            tophat_integral = cv.integral(img_gray, sdepth=cv.CV_64F)
+            return img_gray, tophat_integral
+
     r = max(2.0, float(radius))
-    open_diam = max(9.0, 4.8 * r)
+    open_diam = max(15.0, 8.5 * r)
 
     if min(H, W) >= 2400 and open_diam >= 28.0:
         ds = 4
@@ -169,17 +187,27 @@ def compute_tophat_and_integral(img_gray, radius):
     return tophat, tophat_integral
 
 
-def _otsu_1d(vals):
-    """Fast 64-bin 1D Otsu threshold + cluster means/stds (t, m0, m1, sd0, sd1)."""
+def _otsu_1d(vals, return_stats=False):
+    """
+    Plateau-centered 128-bin 1D Otsu threshold + robust cluster statistics:
+    returns ``(thresh, a0, a1, m0, m1)`` (plus ``(eta2, fisher_iqr)`` if ``return_stats=True``):
+      - ``thresh`` centers across flat maximum-variance plateaus / empty inter-class valleys.
+      - ``m0, m1`` are the medians of class 0 and class 1.
+      - ``a0, a1`` are the 75th percentile of class 0 and 25th percentile of class 1.
+      - ``eta2`` is scale-invariant Otsu variance explained (between_var / total_var in [0, 1]).
+      - ``fisher_iqr`` is scale-invariant mode separation (m1 - m0) / (iqr0 + iqr1).
+    """
     if vals.size < 4:
         m = float(np.mean(vals)) if vals.size else 0.0
-        return m, m, m + 1.0, 1.0, 1.0
+        base = (m, m, m + 1.0, m, m + 1.0)
+        return (*base, 0.0, 0.0) if return_stats else base
 
     vmin, vmax = float(np.min(vals)), float(np.max(vals))
     if vmax - vmin < 1e-4:
-        return vmin, vmin, vmax + 1.0, 1.0, 1.0
+        base = (vmin, vmin, vmax + 1.0, vmin, vmax + 1.0)
+        return (*base, 0.0, 0.0) if return_stats else base
 
-    hist, edges = np.histogram(vals, bins=64, range=(vmin, vmax))
+    hist, edges = np.histogram(vals, bins=128, range=(vmin, vmax))
     centers = 0.5 * (edges[:-1] + edges[1:])
     w0 = np.cumsum(hist).astype(np.float64)
     total = w0[-1]
@@ -191,28 +219,72 @@ def _otsu_1d(vals):
     mu1 = (sum_all - csum) / np.maximum(w1, 1.0)
 
     between = w0[:-1] * w1[:-1] * ((mu0[:-1] - mu1[:-1]) ** 2)
-    idx = int(np.argmax(between))
-    thresh = float(centers[idx])
+    bmax = float(np.max(between))
+    if bmax <= 0.0:
+        mid = 0.5 * (vmin + vmax)
+        base = (mid, vmin, vmax, vmin, vmax)
+        return (*base, 0.0, 0.0) if return_stats else base
+
+    tot_var = float(np.var(vals))
+    eta2 = float(np.clip(bmax / max(1e-9, (total * total) * tot_var), 0.0, 1.0)) if tot_var > 1e-9 else 0.0
+
+    ties = np.flatnonzero(between >= bmax * (1.0 - 1e-5))
+    thresh = 0.5 * float(centers[int(ties[0])] + centers[int(ties[-1])])
 
     s0 = vals[vals <= thresh]
     s1 = vals[vals > thresh]
     if s0.size == 0 or s1.size == 0:
-        return thresh, vmin, vmax, 1.0, 1.0
+        base = (thresh, vmin, vmax, vmin, vmax)
+        return (*base, 0.0, 0.0) if return_stats else base
 
-    m0 = float(np.mean(s0))
-    m1 = float(np.mean(s1))
-    sd0 = max(0.5, float(np.std(s0)))
-    sd1 = max(0.5, float(np.std(s1)))
+    max_s0 = float(np.max(s0))
+    min_s1 = float(np.min(s1))
+    if min_s1 > max_s0:
+        thresh = 0.5 * (max_s0 + min_s1)
 
-    for _ in range(2):
-        thresh = (m0 * sd1 + m1 * sd0) / (sd0 + sd1)
-        s0 = vals[vals <= thresh]
-        s1 = vals[vals > thresh]
-        if s0.size >= 2 and s1.size >= 2:
-            m0, m1 = float(np.mean(s0)), float(np.mean(s1))
-            sd0, sd1 = max(0.5, float(np.std(s0))), max(0.5, float(np.std(s1)))
+    m0 = float(np.median(s0))
+    m1 = float(np.median(s1))
+    sep = max(1e-3, m1 - m0)
+    thresh = float(np.clip(thresh, m0 + 0.18 * sep, m1 - 0.18 * sep))
 
-    return thresh, m0, m1, sd0, sd1
+    s0 = vals[vals <= thresh]
+    s1 = vals[vals > thresh]
+    if s0.size >= 2 and s1.size >= 2:
+        q25_0, m0, a0 = [float(v) for v in np.percentile(s0, [25, 50, 75])]
+        a1, m1, q75_1 = [float(v) for v in np.percentile(s1, [25, 50, 75])]
+        iqr_sum = max(0.5, (a0 - q25_0) + (q75_1 - a1))
+        fisher_iqr = float((m1 - m0) / iqr_sum)
+    else:
+        a0, a1 = m0, m1
+        fisher_iqr = 0.0
+
+    a0 = min(a0, thresh - 0.15 * max(1.0, thresh - m0))
+    a1 = max(a1, thresh + 0.15 * max(1.0, m1 - thresh))
+    base = (thresh, a0, a1, m0, m1)
+    return (*base, eta2, fisher_iqr) if return_stats else base
+
+
+def _inpaint_unimodal_blocks(grid_val, valid_mask, fallback_val):
+    """
+    Propagate local threshold/cluster statistics from verified bimodal blocks into
+    unimodal (all-0 or all-1) blocks via iterative Gaussian normalized convolution so
+    unimodal blocks inherit their neighborhood's local grey-tone and contrast regime.
+    """
+    if not np.any(valid_mask):
+        return np.full_like(grid_val, fallback_val, dtype=np.float32)
+    if np.all(valid_mask):
+        return grid_val.copy()
+
+    w = valid_mask.astype(np.float32)
+    num = (grid_val * w).astype(np.float32)
+    for sig in (1.2, 2.5, 5.0):
+        num_b = cv.GaussianBlur(num, (0, 0), sigmaX=sig, sigmaY=sig, borderType=cv.BORDER_REPLICATE)
+        w_b = cv.GaussianBlur(w, (0, 0), sigmaX=sig, sigmaY=sig, borderType=cv.BORDER_REPLICATE)
+        fill = np.where(w_b > 1e-4, num_b / np.maximum(w_b, 1e-4), fallback_val)
+        num = np.where(valid_mask, grid_val, fill).astype(np.float32)
+        w = np.where(valid_mask, 1.0, np.clip(w_b * 3.0, 0.0, 0.9)).astype(np.float32)
+        num = num * w
+    return np.where(valid_mask, grid_val, fill).astype(np.float32)
 
 
 def adaptive_classify_bits(
@@ -224,11 +296,13 @@ def adaptive_classify_bits(
     mg_y,
     radius,
     confidence_thresh=0.30,
-    block_bits=32,
+    block_bits=20,
 ):
     """
-    Classify every grid intersection (mg_x, mg_y) into 1/0 using local Top-Hat response
-    and smoothly interpolated tiled bimodal (Otsu / 2-Gaussian) thresholds.
+    Classify every grid intersection (mg_x, mg_y) into 1/0 using local Top-Hat / luminance
+    response, scale-invariant bimodal tiled Otsu thresholds (handling variable grey tones
+    and non-constant contrast across the scan), spatial neighborhood interpolation for
+    unimodal blocks, and asymmetric cluster-anchored confidence scoring.
     """
     Nr, Nc = mg_x.shape
     if Nr == 0 or Nc == 0:
@@ -237,8 +311,8 @@ def adaptive_classify_bits(
         return empty_b, empty_f, empty_b.copy(), empty_f.copy()
 
     r = max(1, int(round(radius)))
-    rx = max(1, int(round(0.72 * r)))
-    ry = max(1, int(round(0.95 * r)))
+    rx = max(min(r, 4), int(round(0.75 * r)))
+    ry = max(min(r, 4), int(round(0.70 * r)))
 
     x0 = np.clip(mg_x - rx, 0, img_w)
     x1 = np.clip(mg_x + rx + 1, 0, img_w)
@@ -254,60 +328,106 @@ def adaptive_classify_bits(
     )
     scores = (th_sums / areas).astype(np.float32)
 
-    g_thresh, g_m0, g_m1, _, _ = _otsu_1d(scores.ravel())
+    g_thresh, g_a0, g_a1, g_m0, g_m1 = _otsu_1d(scores.ravel())
     g_sep = max(1.0, g_m1 - g_m0)
+    min_local_sep = max(2.5, 0.05 * g_sep)
 
     n_br = max(1, (Nr + block_bits - 1) // block_bits)
     n_bc = max(1, (Nc + block_bits - 1) // block_bits)
+    pad_b = max(6, block_bits // 3)
 
     grid_T = np.full((n_br, n_bc), g_thresh, dtype=np.float32)
+    grid_a0 = np.full((n_br, n_bc), g_a0, dtype=np.float32)
+    grid_a1 = np.full((n_br, n_bc), g_a1, dtype=np.float32)
     grid_m0 = np.full((n_br, n_bc), g_m0, dtype=np.float32)
     grid_m1 = np.full((n_br, n_bc), g_m1, dtype=np.float32)
+    bimodal_mask = np.zeros((n_br, n_bc), dtype=bool)
+    block_meds = np.full((n_br, n_bc), float(np.median(scores)), dtype=np.float32)
 
     for br in range(n_br):
-        r0 = max(0, br * block_bits - block_bits // 4)
-        r1 = min(Nr, (br + 1) * block_bits + block_bits // 4)
+        r0 = max(0, br * block_bits - pad_b)
+        r1 = min(Nr, (br + 1) * block_bits + pad_b)
         for bc in range(n_bc):
-            c0 = max(0, bc * block_bits - block_bits // 4)
-            c1 = min(Nc, (bc + 1) * block_bits + block_bits // 4)
+            c0 = max(0, bc * block_bits - pad_b)
+            c1 = min(Nc, (bc + 1) * block_bits + pad_b)
             sub_s = scores[r0:r1, c0:c1].ravel()
-            if sub_s.size < 24:
+            if sub_s.size == 0:
                 continue
-            lt, lm0, lm1, _, _ = _otsu_1d(sub_s)
+            block_meds[br, bc] = float(np.median(sub_s))
+            if sub_s.size < 16:
+                continue
+            lt, la0, la1, lm0, lm1, eta2, fisher_iqr = _otsu_1d(sub_s, return_stats=True)
             l_sep = lm1 - lm0
-            if l_sep >= 0.45 * g_sep:
+            n0 = int(np.sum(sub_s <= lt))
+            n1 = int(sub_s.size - n0)
+            min_sup = max(4, int(0.025 * sub_s.size))
+            # Scale-invariant bimodality: accepts dark/low-contrast tiles (even when lm1 < g_thresh!)
+            # while rejecting flat single-class 0x00 / 0xFF tiles via eta2 + IQR separation.
+            if (
+                l_sep >= min_local_sep
+                and n0 >= min_sup
+                and n1 >= min_sup
+                and eta2 >= 0.48
+                and fisher_iqr >= 1.15
+            ):
                 grid_T[br, bc] = lt
+                grid_a0[br, bc] = la0
+                grid_a1[br, bc] = la1
                 grid_m0[br, bc] = lm0
                 grid_m1[br, bc] = lm1
-            else:
-                med = float(np.median(sub_s))
-                shift = (med - g_m0) if abs(med - g_m0) <= abs(med - g_m1) else (med - g_m1)
-                grid_T[br, bc] = g_thresh + 0.5 * shift
-                grid_m0[br, bc] = g_m0 + 0.5 * shift
-                grid_m1[br, bc] = g_m1 + 0.5 * shift
+                bimodal_mask[br, bc] = True
+
+    if np.any(bimodal_mask) and not np.all(bimodal_mask):
+        ref_T = _inpaint_unimodal_blocks(grid_T, bimodal_mask, g_thresh)
+        ref_a0 = _inpaint_unimodal_blocks(grid_a0, bimodal_mask, g_a0)
+        ref_a1 = _inpaint_unimodal_blocks(grid_a1, bimodal_mask, g_a1)
+        ref_m0 = _inpaint_unimodal_blocks(grid_m0, bimodal_mask, g_m0)
+        ref_m1 = _inpaint_unimodal_blocks(grid_m1, bimodal_mask, g_m1)
+        uni = ~bimodal_mask
+        ref_sep = np.maximum(1.0, ref_m1 - ref_m0)
+        near_0 = np.abs(block_meds - ref_m0) <= np.abs(block_meds - ref_m1)
+        shift = np.where(near_0, block_meds - ref_m0, block_meds - ref_m1)
+        shift = np.clip(shift, -0.30 * ref_sep, 0.30 * ref_sep)
+        grid_T[uni] = ref_T[uni] + 0.35 * shift[uni]
+        grid_a0[uni] = np.maximum(0.0, ref_a0[uni] + 0.35 * shift[uni])
+        grid_a1[uni] = ref_a1[uni] + 0.35 * shift[uni]
+        grid_m0[uni] = np.maximum(0.0, ref_m0[uni] + 0.35 * shift[uni])
+        grid_m1[uni] = ref_m1[uni] + 0.35 * shift[uni]
 
     if n_br > 1 or n_bc > 1:
-        grid_T = cv.GaussianBlur(grid_T, (3, 3), 0.8)
-        grid_m0 = cv.GaussianBlur(grid_m0, (3, 3), 0.8)
-        grid_m1 = cv.GaussianBlur(grid_m1, (3, 3), 0.8)
+        grid_T = cv.GaussianBlur(grid_T, (3, 3), 0.75)
+        grid_a0 = cv.GaussianBlur(grid_a0, (3, 3), 0.75)
+        grid_a1 = cv.GaussianBlur(grid_a1, (3, 3), 0.75)
+        grid_m0 = cv.GaussianBlur(grid_m0, (3, 3), 0.75)
+        grid_m1 = cv.GaussianBlur(grid_m1, (3, 3), 0.75)
         T_map = cv.resize(grid_T, (Nc, Nr), interpolation=cv.INTER_LINEAR)
+        a0_map = cv.resize(grid_a0, (Nc, Nr), interpolation=cv.INTER_LINEAR)
+        a1_map = cv.resize(grid_a1, (Nc, Nr), interpolation=cv.INTER_LINEAR)
         m0_map = cv.resize(grid_m0, (Nc, Nr), interpolation=cv.INTER_LINEAR)
         m1_map = cv.resize(grid_m1, (Nc, Nr), interpolation=cv.INTER_LINEAR)
     else:
         T_map = np.full((Nr, Nc), g_thresh, dtype=np.float32)
+        a0_map = np.full((Nr, Nc), g_a0, dtype=np.float32)
+        a1_map = np.full((Nr, Nc), g_a1, dtype=np.float32)
         m0_map = np.full((Nr, Nc), g_m0, dtype=np.float32)
         m1_map = np.full((Nr, Nc), g_m1, dtype=np.float32)
 
     bits = scores > T_map
 
-    half_sep = np.maximum(1.0, 0.5 * (m1_map - m0_map))
-    confidence = np.clip(np.abs(scores - T_map) / half_sep, 0.0, 1.0).astype(np.float32)
+    local_sep = np.maximum(1.0, m1_map - m0_map)
+    min_denom = np.maximum(1.5, 0.12 * local_sep)
+    denom_0 = np.maximum(min_denom, T_map - a0_map)
+    denom_1 = np.maximum(min_denom, a1_map - T_map)
+    raw_conf = np.where(bits, (scores - T_map) / denom_1, (T_map - scores) / denom_0)
+    sep_quality = np.clip(local_sep / max(3.5, min_local_sep), 0.0, 1.0)
+    confidence = (np.clip(raw_conf, 0.0, 1.0) * sep_quality).astype(np.float32)
 
     oob = (mg_x < rx) | (mg_x >= img_w - rx) | (mg_y < ry) | (mg_y >= img_h - ry)
     confidence[oob] = 0.0
 
     if raw_integral is not None:
-        missing_via = (m0_map > 8.0) & (scores < (m0_map - 0.65 * half_sep))
+        half_sep = np.maximum(1.0, 0.5 * local_sep)
+        missing_via = (m0_map > 12.0) & (scores < (m0_map - 0.65 * half_sep))
         confidence[missing_via] = np.minimum(confidence[missing_via], float(confidence_thresh) * 0.5)
 
     low_conf_mask = confidence < float(confidence_thresh)
@@ -359,13 +479,14 @@ def _dp_place_groups_1d(
     valid_start = (grid >= 1.0) & (grid + max_span <= float(L - 2))
 
     teeth_sum = np.zeros(M, dtype=np.float64)
-    pen_sum = np.zeros(M, dtype=np.float64)
+    pen_teeth_sum = np.zeros(M, dtype=np.float64)
+    pen_span_sum = np.zeros(M, dtype=np.float64)
 
     for k in range(G):
         tk = grid + k * steps
         teeth_sum += interp1(adj_tooth, tk)
         if tooth_penalty is not None:
-            pen_sum += interp1(tooth_penalty, tk)
+            pen_teeth_sum += interp1(tooth_penalty, tk)
 
     if G >= 2:
         mid_tooth_sum = np.zeros(M, dtype=np.float64)
@@ -373,15 +494,15 @@ def _dp_place_groups_1d(
             mk = grid + (k + 0.5) * steps
             mid_tooth_sum += interp1(tooth_score, mk)
             if span_penalty is not None:
-                pen_sum += interp1(span_penalty, mk)
-            if tooth_penalty is not None:
-                pen_sum += 0.85 * interp1(tooth_penalty, mk)
+                pen_span_sum += interp1(span_penalty, mk)
         mid_term = -0.28 * (mid_tooth_sum / (G - 1))
+        pen_avg = (pen_teeth_sum / G) + (pen_span_sum / (G - 1))
     else:
         mid_term = 0.0
+        pen_avg = pen_teeth_sum
 
-    raw_group = (teeth_sum / G) + mid_term - pen_sum
-    clean_vals = raw_group[valid_start & (pen_sum < 0.25 * p90_pos)]
+    raw_group = (teeth_sum / G) + mid_term - pen_avg
+    clean_vals = raw_group[valid_start & (pen_avg < 0.25 * p90_pos)]
     if clean_vals.size == 0:
         return []
 
@@ -592,9 +713,23 @@ def auto_detect_rom_grid(
         else np.array([0.0, slope_y_mid, int_y_mid])
     )
 
-    mean_y_signed = np.mean(y_aligned, axis=0).astype(np.float64)
+    # Normalize each valid vertical slice by its own local p92 amplitude so dim/low-contrast
+    # scan regions contribute equally without amplifying empty noise margins
+    slice_amps = [float(np.percentile(np.maximum(0.0, ya), 92)) for ya in y_aligned]
+    med_y_amp = float(np.median([a for a in slice_amps if a > 0.5])) if any(a > 0.5 for a in slice_amps) else 1.0
+    if med_y_amp > 1e-3 and len(y_aligned) >= 2:
+        y_normed = []
+        hm_normed = []
+        for ya, hma, amp in zip(y_aligned, hmod_aligned, slice_amps):
+            sc = float(np.clip(med_y_amp / max(0.18 * med_y_amp, amp), 0.5, 4.0))
+            y_normed.append(ya * sc)
+            hm_normed.append(hma * sc)
+        mean_y_signed = np.mean(y_normed, axis=0).astype(np.float64)
+        mean_hmod_y = np.mean(hm_normed, axis=0).astype(np.float64)
+    else:
+        mean_y_signed = np.mean(y_aligned, axis=0).astype(np.float64)
+        mean_hmod_y = np.mean(hmod_aligned, axis=0).astype(np.float64)
     mean_y_pos = np.maximum(0.0, mean_y_signed)
-    mean_hmod_y = np.mean(hmod_aligned, axis=0).astype(np.float64)
 
     yp_z = mean_y_pos - mean_y_pos.mean()
     min_ly = max(5, int(round(1.8 * est_r)))
@@ -621,9 +756,12 @@ def auto_detect_rom_grid(
     tooth_pen_y = np.zeros(H, dtype=np.float64)
     p90_y = max(1.0, float(np.percentile(mean_y_pos, 90)))
 
-    # Penalize completely dark/unphotographed top/bottom black padding rows
-    row_p95_sub = np.percentile(sub[:, :: max(1, W // 256)], 95, axis=1)
-    tooth_pen_y[row_p95_sub < 14.0] = 5.0 * p90_y
+    # Penalize genuinely unphotographed wide top/bottom black padding margins (smoothed over several bit pitches
+    # so dark inter-row spaces between sparse thin-ring vias are never penalized)
+    row_p995 = np.percentile(sub[:, :: max(1, W // 256)], 99.5, axis=1).astype(np.float32)
+    k_pad_y = max(15, int(round(8.0 * est_r)) | 1)
+    row_env = cv.GaussianBlur(row_p995.reshape(-1, 1), (1, k_pad_y), 0).ravel()
+    tooth_pen_y[row_env < 8.0] = 5.0 * p90_y
 
     trench_thresh = None
     if G_r == 2 and len(raw_y) >= 8:
@@ -810,6 +948,8 @@ def auto_detect_rom_grid(
     zone_xc, zone_sl, zone_int = [], [], []
     full_x_dog_signed = np.zeros(W, dtype=np.float64)
 
+    zone_raw_profs = []
+    zone_amps = []
     for zb in range(n_xb):
         zx0, zx1 = int(xb_edges[zb]), int(xb_edges[zb + 1])
         zw = zx1 - zx0
@@ -838,8 +978,23 @@ def auto_detect_rom_grid(
             zone_xc.append(0.5 * (zx0 + zx1))
             zone_sl.append(sl_z)
             zone_int.append(int_z)
-        for p, dm in zip(z_profs_signed, dx_m):
-            full_x_dog_signed[zx0:zx1] += np.roll(p, -int(round(dm))) / max(1, n_ys)
+        z_acc = np.zeros(zw, dtype=np.float64)
+        valid_slices_z = [idx_s for idx_s in range(n_ys) if val_z[idx_s]] if np.any(val_z) else list(range(n_ys))
+        for idx_s in valid_slices_z:
+            z_acc += np.roll(z_profs_signed[idx_s], -int(round(dx_m[idx_s]))) / max(1, len(valid_slices_z))
+        z_amp = float(np.percentile(np.maximum(0.0, z_acc), 92))
+        zone_raw_profs.append((zx0, zx1, z_acc))
+        zone_amps.append(z_amp)
+
+    # Local-gain normalize horizontal zones so faint/low-contrast sides of a scan have equal column peak height
+    pos_amps = [a for a in zone_amps if a > 0.5]
+    med_z_amp = float(np.median(pos_amps)) if pos_amps else 1.0
+    for (zx0, zx1, z_acc), z_amp in zip(zone_raw_profs, zone_amps):
+        if med_z_amp > 1e-3 and n_xb >= 2 and z_amp > 0.04 * med_z_amp:
+            sc_z = float(np.clip(med_z_amp / max(0.12 * med_z_amp, z_amp), 0.5, 5.5))
+        else:
+            sc_z = 1.0
+        full_x_dog_signed[zx0:zx1] = z_acc * sc_z
 
     if len(zone_xc) >= 2:
         a_sx, b_sx = np.polyfit(zone_xc, zone_sl, 1)
@@ -898,9 +1053,11 @@ def auto_detect_rom_grid(
     span_pen_x = np.zeros(W, dtype=np.float64)
     p90_x = max(1.0, float(np.percentile(full_x_pos, 90)))
 
-    # Penalize completely dark/unphotographed left/right black padding columns
-    col_p95_sub = np.percentile(sub[:: max(1, H // 256), :], 95, axis=0)
-    tooth_pen_x[col_p95_sub < 14.0] = 5.0 * p90_x
+    # Penalize genuinely unphotographed wide left/right black padding margins
+    col_p995 = np.percentile(sub[:: max(1, H // 256), :], 99.5, axis=0).astype(np.float32)
+    k_pad_x = max(15, int(round(8.0 * est_r)) | 1)
+    col_env = cv.GaussianBlur(col_p995.reshape(1, -1), (k_pad_x, 1), 0).ravel()
+    tooth_pen_x[col_env < 8.0] = 5.0 * p90_x
 
     if filter_rails and len(cands) >= 6 and len(final_y) >= 5:
         rx_b = max(1, int(round(0.14 * fund_x)))
@@ -954,35 +1111,42 @@ def auto_detect_rom_grid(
         scores_hp = scores - cv.blur(scores, (1, k_rows))
         c_stds = scores_hp.std(axis=0)
         c_means = scores.mean(axis=0)
-        med_std = float(np.median(c_stds))
-        med_mean = float(np.median(c_means))
         med_chan = float(np.median(off_chan))
         med_strap = float(np.median(off_strap))
         distinct_chan = med_strap > 1.25 * med_chan
 
-        bad_col = np.zeros(len(cands), dtype=bool)
-        is_rail = np.zeros(len(cands), dtype=bool)
-        for i in range(len(cands)):
+        # Use sliding local 17-column medians so dim/low-contrast scan zones compare rails/O-vias
+        # against their own local contrast regime rather than distant bright columns
+        win_c = 8
+        n_cands = len(cands)
+        bad_col = np.zeros(n_cands, dtype=bool)
+        is_rail = np.zeros(n_cands, dtype=bool)
+        for i in range(n_cands):
+            lo_i, hi_i = max(0, i - win_c), min(n_cands, i + win_c + 1)
+            loc_med_std = max(1e-3, float(np.median(c_stds[lo_i:hi_i])))
+            loc_med_mean = max(1e-3, float(np.median(c_means[lo_i:hi_i])))
+            loc_med_chan = max(1e-3, float(np.median(off_chan[lo_i:hi_i])))
+
             hi_on = max(float(c_means[i]), float(off_strap[i]))
             lo_on = min(float(c_means[i]), float(off_strap[i]))
             # 1. Continuous vertical power rail: stays bright straight across dark inter-group horizontal channels
-            if distinct_chan and off_chan[i] > max(1.55 * med_chan, 0.70 * c_means[i]) and c_means[i] > 0.50 * med_mean:
+            if distinct_chan and off_chan[i] > max(1.55 * loc_med_chan, 0.70 * c_means[i]) and c_means[i] > 0.50 * loc_med_mean:
                 bad_col[i] = True
                 is_rail[i] = True
-            elif c_stds[i] < 0.52 * med_std and off_chan[i] > max(1.45 * med_chan, 0.65 * c_means[i]) and c_means[i] > 0.55 * med_mean:
+            elif c_stds[i] < 0.52 * loc_med_std and off_chan[i] > max(1.45 * loc_med_chan, 0.65 * c_means[i]) and c_means[i] > 0.55 * loc_med_mean:
                 bad_col[i] = True
                 is_rail[i] = True
             # 2. Isolated O-ground via column (paired-strap ROMs): zero bit modulation, bright rings, dark inter-pair channel & dark notch
             elif (
                 has_paired_rows
                 and distinct_chan
-                and c_stds[i] < 0.55 * med_std
-                and hi_on > 0.60 * med_mean
-                and (lo_on < 0.62 * hi_on or off_chan[i] < 0.48 * med_chan)
+                and c_stds[i] < 0.55 * loc_med_std
+                and hi_on > 0.60 * loc_med_mean
+                and (lo_on < 0.62 * hi_on or off_chan[i] < 0.48 * max(med_chan, loc_med_chan))
             ):
                 bad_col[i] = True
             # 3. Unpaired ROM constant bright ground/select bar between column groups
-            elif (not has_paired_rows or not distinct_chan) and c_stds[i] < 0.48 * med_std and c_means[i] > 0.78 * med_mean:
+            elif (not has_paired_rows or not distinct_chan) and c_stds[i] < 0.48 * loc_med_std and c_means[i] > 0.78 * loc_med_mean:
                 bad_col[i] = True
 
         pen_hw = max(2, int(round(0.30 * fund_x)))
@@ -993,7 +1157,15 @@ def auto_detect_rom_grid(
             span_pen_x[x0:x1] = 4.0 * p90_x
 
         for i in range(len(cands) - 1):
-            if cands[i + 1] - cands[i] > 1.45 * fund_x:
+            gap_cx = cands[i + 1] - cands[i]
+            # Skip integer 2x pitch gaps (~1.88..2.14 * fund_x) when neither neighbor is bad_col,
+            # so a single faint/missed column peak inside a dim scan zone never blocks its group!
+            is_single_missed_col = (
+                (not bad_col[i])
+                and (not bad_col[i + 1])
+                and (1.88 * fund_x <= gap_cx <= 2.14 * fund_x)
+            )
+            if gap_cx > 1.45 * fund_x and not is_single_missed_col:
                 x0 = int(round(cands[i] + 0.35 * fund_x))
                 x1 = int(round(cands[i + 1] - 0.35 * fund_x))
                 if x1 > x0:
@@ -1007,7 +1179,9 @@ def auto_detect_rom_grid(
             for ki in kept_c[1:]:
                 xp, xc_cur = cands[cur[-1]], cands[ki]
                 has_r = bool(np.any((rail_xs > xp) & (rail_xs < xc_cur)))
-                is_moat = (ki == cur[-1] + 1) and ((xc_cur - xp) > 1.68 * fund_x)
+                is_moat = (ki == cur[-1] + 1) and ((xc_cur - xp) > 1.68 * fund_x) and not (1.88 * fund_x <= (xc_cur - xp) <= 2.14 * fund_x)
+                # Note: an excluded O-via between two valid groups produces (xc_cur - xp) ~ 3.5*fund_x,
+                # so only prune genuinely tiny (< min(4, G_c)) peripheral stub clusters!
                 if has_r or is_moat or (xc_cur - xp) > 2.35 * fund_x:
                     clusters.append(cur)
                     cur = [ki]
@@ -1015,7 +1189,7 @@ def auto_detect_rom_grid(
                     cur.append(ki)
             clusters.append(cur)
             max_cl = max(len(cl) for cl in clusters)
-            min_cl_need = max(G_c, int(0.15 * max_cl))
+            min_cl_need = min(max(2, G_c // 2), max(2, int(0.15 * max_cl)))
             for cl in clusters:
                 if len(cl) < min_cl_need:
                     x0 = max(0, int(cands[cl[0]] - 0.4 * fund_x))

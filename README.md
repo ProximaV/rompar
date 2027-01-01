@@ -89,6 +89,8 @@ python stitch.py "examples/example for stitching" -o stitched_rom.jpg -q 95 -j 8
 | `--max-overlap <FLOAT>` | `0.35` | Maximum expected fractional overlap between adjacent tiles |
 | `--max-drift <FLOAT>` | `0.28` | Maximum lateral row-to-row X drift as a fraction of tile width |
 | `--no-auto-level` | `False` | Disable automatic global rotation leveling of horizontal ROM wordlines |
+| `--no-equalize` | `False` | Disable automatic flat-field vignetting and per-tile seam gain/offset tone leveling |
+| `--normalize-contrast` | `False` | Apply smooth local dynamic-range contrast normalization across the stitched mosaic |
 | `-j`, `--threads <INT>` | CPU count | Worker threads for parallel tile loading and FFT correlation |
 | `--meta <JSON>` | *(none)* | Write seam residual metrics and alignment diagnostics to a JSON file |
 
